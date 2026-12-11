@@ -138,6 +138,19 @@ OTP_AUTO_CREATE_USERS = True     # first successful login creates a buyer accoun
 DEFAULT_PAYMENT_METHOD = "card"
 ALLOW_CASH_ON_DELIVERY = False
 
+# --- Payment gateway ---
+# "fake" runs the whole flow with no account and no network, "manual" is an
+# admin marking an order paid by hand, "paymob" is the real one and refuses to
+# work until the four keys below are filled in.
+PAYMENT_PROVIDER = "fake"
+FAKE_PAYMENT_SECRET = "dev-fake-secret-change-me"
+PAYMOB_API_KEY = ""
+PAYMOB_INTEGRATION_ID = ""
+PAYMOB_IFRAME_ID = ""
+PAYMOB_HMAC_SECRET = ""
+#: the public base the gateway should call back on, e.g. https://souq.example
+PAYMENT_WEBHOOK_BASE_URL = ""
+
 # --- Verification documents ---
 # A seller or a rider uploads one document (a police clearance, a commercial
 # register). It is written to a directory outside the web root and outside

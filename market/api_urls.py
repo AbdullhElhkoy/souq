@@ -75,6 +75,18 @@ urlpatterns = [
         name="order-assign-driver",
     ),
     path("orders/<int:pk>/rate/", views.OrderRateView.as_view(), name="order-rate"),
+    path("orders/<int:pk>/pay/intent/", views.PaymentIntentView.as_view(), name="order-pay-intent"),
+    path("orders/<int:pk>/refund/", views.OrderRefundView.as_view(), name="order-refund"),
+    path(
+        "payments/webhook/<str:provider>/",
+        views.PaymentWebhookView.as_view(),
+        name="payment-webhook",
+    ),
+    path(
+        "payments/fake/simulate/<int:pk>/",
+        views.FakeCheckoutView.as_view(),
+        name="payment-fake-simulate",
+    ),
     path("sub-orders/", views.SubOrderListView.as_view(), name="sub-order-list"),
     path("sub-orders/<int:pk>/", views.SubOrderDetailView.as_view(), name="sub-order-detail"),
     path(

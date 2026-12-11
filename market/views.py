@@ -304,6 +304,16 @@ class OrderPayView(APIView):
         order = get_object_or_404(visible_orders(request.user), pk=pk)
         if not can_pay_order(request.user, order):
             raise PermissionDenied("Only the buyer pays for this order.")
+        # With a real gateway running, money only moves through a signed
+        # callback. This endpoint stays for the fake and manual providers, and
+        # for an admin marking a pilot order paid by hand.
+        from django.conf import settings as django_settings
+
+        provider = (getattr(django_settings, "PAYMENT_PROVIDER", "fake") or "fake").lower()
+        if provider not in ("fake", "manual") and not is_admin(request.user):
+            raise PermissionDenied(
+                "الدفع بيتم من بوابة الدفع. استخدم /api/orders/<id>/pay/intent/."
+            )
         serializer = PaySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         run(
@@ -1053,3 +1063,98 @@ class OrderRiderView(APIView):
         if card is None:
             raise Http404("No rider on this order yet.")
         return Response(card)
+
+
+# ---------------------------------------------------------------------------
+# Payments: intent, callback, refund
+# ---------------------------------------------------------------------------
+
+
+class PaymentIntentView(APIView):
+    """POST /api/orders/<id>/pay/intent/ - open an attempt with the gateway.
+
+    The buyer gets a reference and, when the gateway has one, a checkout URL.
+    Nothing is marked paid here: only a verified callback does that.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        order = get_object_or_404(visible_orders(request.user), pk=pk)
+        if not can_pay_order(request.user, order):
+            raise PermissionDenied("Only the buyer pays for this order.")
+        payload = services.start_payment(
+            order,
+            method=request.data.get("method"),
+            return_url=request.data.get("return_url", ""),
+        )
+        return Response(payload, status=status.HTTP_201_CREATED)
+
+
+class PaymentWebhookView(APIView):
+    """POST /api/payments/webhook/<provider>/ - the gateway calls us back.
+
+    Public on purpose (the gateway has no login), protected by the signature
+    check inside the provider, and idempotent through the event row.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request, provider):
+        headers = {key: value for key, value in request.headers.items()}
+        headers.update(request.META)
+        result = run(
+            services.handle_payment_webhook, provider, request.body, headers
+        )
+        return Response(result)
+
+
+class FakeCheckoutView(APIView):
+    """POST /api/payments/fake/simulate/<order id>/  {"outcome": "success"}
+
+    Development only: makes the fake gateway send its signed callback through
+    the same webhook path a real gateway uses. Refused unless the active
+    provider is the fake one.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        from .payments import FakeProvider, get_provider
+
+        provider = get_provider()
+        if not isinstance(provider, FakeProvider):
+            raise Http404("The fake gateway is not active.")
+        order = get_object_or_404(visible_orders(request.user), pk=pk)
+        outcome = request.data.get("outcome", "success")
+        body, signature = provider.build_callback(
+            order, outcome=outcome, event_id=request.data.get("event_id", "")
+        )
+        result = run(
+            services.handle_payment_webhook,
+            "fake",
+            body,
+            {"X-Souq-Signature": signature},
+        )
+        return Response(result)
+
+
+class OrderRefundView(APIView):
+    """POST /api/orders/<id>/refund/ - platform only: refund through the gateway.
+
+    The gateway is asked first, then the ledger reverses the split.
+    """
+
+    permission_classes = [IsAdmin]
+
+    def post(self, request, pk):
+        order = get_object_or_404(Order, pk=pk)
+        result = run(
+            services.refund_order,
+            order,
+            request.data.get("amount"),
+            request.data.get("reason", ""),
+            request.user,
+        )
+        return Response(result)

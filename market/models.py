@@ -716,6 +716,10 @@ class Payment(TimeStampedModel):
 
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="payments")
     method = models.CharField(max_length=20, choices=Method.choices, default=Method.CASH)
+    #: which gateway took this payment ("fake", "manual", "paymob")
+    provider = models.CharField(max_length=20, blank=True)
+    #: where the buyer is sent to pay; never a secret
+    checkout_url = models.CharField(max_length=500, blank=True)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
     amount = models.DecimalField(max_digits=MONEY_MAX_DIGITS, decimal_places=MONEY_DECIMAL_PLACES)
     provider_reference = models.CharField(max_length=120, blank=True)
@@ -1096,3 +1100,34 @@ class PhoneOTP(TimeStampedModel):
     @property
     def is_usable(self) -> bool:
         return self.consumed_at is None and not self.is_expired
+
+
+class PaymentWebhookEvent(models.Model):
+    """Every callback a gateway sends, recorded before it is acted on.
+
+    `(provider, event_id)` is unique, so a repeated callback is recognised and
+    answered with "already handled" instead of paying the order twice.
+    """
+
+    provider = models.CharField(max_length=20)
+    event_id = models.CharField(max_length=120)
+    order = models.ForeignKey(
+        Order, null=True, blank=True, on_delete=models.SET_NULL, related_name="webhook_events"
+    )
+    payload = models.JSONField(default=dict, blank=True)
+    received_at = models.DateTimeField(default=timezone.now)
+    processed = models.BooleanField(default=False)
+    outcome = models.CharField(max_length=30, blank=True)
+
+    class Meta:
+        ordering = ["-received_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["provider", "event_id"], name="one_webhook_event_per_provider"
+            ),
+        ]
+        verbose_name = "payment webhook event"
+        verbose_name_plural = "payment webhook events"
+
+    def __str__(self):
+        return f"{self.provider}:{self.event_id} ({self.outcome or 'received'})"

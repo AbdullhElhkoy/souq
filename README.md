@@ -34,7 +34,7 @@ market/prohibited.py       the prohibited list matcher (Arabic normalisation)
 market/documents.py        private storage for verification documents
 market/content.py          seed_content: upserts the lists and the policies
 market/seed_data.py        the 16 prohibited categories and the 5 policy pages
-market/tests/              216 tests
+market/tests/              235 tests
 market/management/commands/ seed_demo, expire_suborders, purge_otps
 
 app/                       Flutter app: buyer, seller, rider (see below)
@@ -329,6 +329,67 @@ Rows a caller may not see come back as **404**, not 403, so the API never
 confirms that an order or a store exists.
 
 ---
+
+## Payments: fake now, Paymob when the keys arrive
+
+The gateway sits behind `market/payments/` and one setting, `PAYMENT_PROVIDER`:
+
+| Value | What it is | Used for |
+|---|---|---|
+| `fake` | signs its own callbacks, no account, no network | development and every test |
+| `manual` | an admin marks the order paid; no callbacks | testing and a pilot |
+| `paymob` | the real gateway, written against their documented flow | production |
+
+The flow is the same for all three:
+
+1. `POST /api/orders/<id>/pay/intent/` opens an attempt and returns a reference
+   and, when the gateway has one, a `checkout_url`. The order is not touched.
+2. The gateway calls back on `POST /api/payments/webhook/<provider>/`. The
+   provider verifies the signature (HMAC-SHA256 for the fake one, Paymob's own
+   HMAC-SHA512 field concatenation for theirs) before anything else. An
+   unsigned or wrongly signed body is a `400` and never reaches the ledger.
+3. Every callback is stored in `PaymentWebhookEvent`, unique per
+   `(provider, event_id)`. A repeat is answered `{"status": "duplicate"}` and
+   pays nothing; a fresh event for an order that is already paid is answered
+   `{"status": "already_paid"}`. A success goes through `mark_order_paid`, the
+   one locked path, so there is no second way to pay an order.
+4. `POST /api/orders/<id>/refund/` (admin) asks the gateway first, then reverses
+   the split in the ledger: the stores and the rider give their share back to
+   the platform, the platform returns the whole total, and every reversal has
+   its own unique reference so a refund cannot be given twice.
+
+With `PAYMENT_PROVIDER` set to anything other than `fake` or `manual`, the old
+`POST /api/orders/<id>/pay/` refuses a buyer, so a real deployment cannot be
+paid around the gateway.
+
+### Switching from fake to Paymob
+
+When the commercial register and the tax card are in and Paymob gives you keys:
+
+1. Put the four values in the environment (or in `config/settings.py` for a
+   local run): `PAYMOB_API_KEY`, `PAYMOB_INTEGRATION_ID`, `PAYMOB_IFRAME_ID`,
+   `PAYMOB_HMAC_SECRET`.
+2. Set `PAYMENT_PROVIDER = "paymob"` and `PAYMENT_WEBHOOK_BASE_URL` to the
+   public address of the API, e.g. `https://api.souq.example`.
+3. In the Paymob dashboard, set the transaction **callback URL** to:
+
+   ```
+   https://api.souq.example/api/payments/webhook/paymob/
+   ```
+
+   (that is `PAYMENT_WEBHOOK_BASE_URL` + `/api/payments/webhook/paymob/`), and
+   make sure the integration's HMAC secret in the dashboard is the same value as
+   `PAYMOB_HMAC_SECRET`.
+4. Restart the app. `GET /api/payment-methods/` and the app's checkout keep
+   working unchanged; the checkout now receives a `checkout_url` instead of
+   paying directly.
+5. Try one real payment for 5 EGP in production with your own card, then check
+   `/admin/` -> Payment webhook events for the `paid` row.
+
+Until those keys exist the Paymob provider **refuses to work**: every call
+raises `ProviderNotConfigured` naming the settings that are missing, and no
+request is made to Paymob. The tests never touch the network: they assert that
+refusal.
 
 ## Prohibited goods and reports
 
@@ -771,8 +832,13 @@ Additive migrations only, no model rewrite.
 - **Token revocation.** `logout` is client-side: drop the token. Turning on
   `token_blacklist` plus `ROTATE_REFRESH_TOKENS` gives server-side logout, and it
   needs one more app and one migration.
-- **A real payment gateway.** `mark_order_paid` records a `Payment` row. No
-  card handling, no webhook, no Paymob integration yet.
+- **A real payment gateway, switched on.** The provider layer, the signed
+  webhook, the idempotency and the refunds are all built and tested against the
+  fake provider. Paymob is written but unexercised: no keys exist, so no real
+  payment has ever run through it.
+- **A checkout screen that follows the redirect.** The API returns
+  `checkout_url`; the app still calls the direct pay endpoint, which only works
+  with `fake` or `manual`.
 - **Automated payouts.** The ledger is correct; `settle_wallet` exists but
   nothing calls it on a schedule.
 - **SMS / push notifications** to store, rider or buyer when an order moves.

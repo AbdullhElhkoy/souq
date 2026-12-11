@@ -16,6 +16,7 @@ from .models import (
     Order,
     OrderItem,
     Payment,
+    PaymentWebhookEvent,
     PhoneOTP,
     Policy,
     PolicyAcceptance,
@@ -402,3 +403,24 @@ class VerificationDocumentAdmin(admin.ModelAdmin):
         if obj.purged_at:
             return "deleted (metadata kept)"
         return "on file" if obj.file else "missing"
+
+
+@admin.register(PaymentWebhookEvent)
+class PaymentWebhookEventAdmin(admin.ModelAdmin):
+    """Every callback a gateway sent, and what we did with it."""
+
+    list_display = ("provider", "event_id", "order", "outcome", "processed", "received_at")
+    list_filter = ("provider", "outcome", "processed", "received_at")
+    search_fields = ("event_id", "order__id")
+    readonly_fields = (
+        "provider",
+        "event_id",
+        "order",
+        "payload",
+        "received_at",
+        "processed",
+        "outcome",
+    )
+
+    def has_add_permission(self, request):
+        return False

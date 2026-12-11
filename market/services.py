@@ -19,6 +19,7 @@ from .models import (
     Order,
     OrderItem,
     Payment,
+    PaymentWebhookEvent,
     Policy,
     PolicyAcceptance,
     Product,
@@ -36,6 +37,11 @@ from .models import (
 )
 
 VOID = SubOrder.VOID_STATUSES
+
+
+def money_str(value) -> str:
+    """Money leaves the API as a string, so no float ever touches a piaster."""
+    return f"{money(value):.2f}"
 
 
 # ---------------------------------------------------------------------------
@@ -1253,3 +1259,205 @@ def can_see_order(user: User, order: Order) -> bool:
     if user is None or not getattr(user, "is_authenticated", False):
         return False
     return is_admin(user) or user.id in order_participant_ids(order)
+
+
+# ---------------------------------------------------------------------------
+# Payment gateways
+# ---------------------------------------------------------------------------
+
+
+def start_payment(order: Order, method: str | None = None, return_url: str = "") -> dict:
+    """Open a payment attempt with the active gateway.
+
+    Returns the reference and, when the gateway has one, the URL to send the
+    buyer to. The order is not touched here: only a verified callback pays it.
+    """
+    from .payments import get_provider
+
+    if order.status != Order.Status.NEW:
+        raise ValidationError({"order": f"Order is '{order.status}', it cannot be paid."})
+
+    provider = get_provider()
+    method = resolve_payment_method(method)
+    intent = provider.create_intent(order, method, return_url=return_url)
+
+    payment = Payment.objects.create(
+        order=order,
+        method=method,
+        status=Payment.Status.PENDING,
+        amount=order.total,
+        provider=provider.name,
+        provider_reference=intent.reference,
+        checkout_url=intent.checkout_url,
+    )
+    return {
+        "payment_id": payment.id,
+        "provider": provider.name,
+        "reference": intent.reference,
+        "checkout_url": intent.checkout_url,
+        "amount": money_str(order.total),
+    }
+
+
+def handle_payment_webhook(provider_name: str, body: bytes, headers: dict) -> dict:
+    """A callback from a gateway: verify, remember, then pay at most once.
+
+    The signature is checked first, so an unsigned or wrongly signed body never
+    reaches the ledger. The event row is unique per (provider, event_id), so a
+    repeat is answered instead of replayed. A success goes through
+    `mark_order_paid`, the one locked path that credits the platform.
+    """
+    from .payments import InvalidSignature, PaymentProviderError, get_provider
+
+    provider = get_provider(provider_name)
+    try:
+        event = provider.verify_and_parse(body, headers)
+    except InvalidSignature as exc:
+        raise ValidationError({"signature": str(exc)})
+    except PaymentProviderError as exc:
+        raise ValidationError({"provider": str(exc)})
+
+    if not event.event_id:
+        raise ValidationError({"event_id": "A callback needs an id to be idempotent."})
+
+    order = Order.objects.filter(pk=event.order_id).first()
+    record, created = PaymentWebhookEvent.objects.get_or_create(
+        provider=event.provider,
+        event_id=event.event_id,
+        defaults={"order": order, "payload": event.raw},
+    )
+    if not created:
+        return {"status": "duplicate", "event_id": event.event_id, "order": event.order_id}
+
+    if order is None:
+        record.outcome = "unknown_order"
+        record.processed = True
+        record.save(update_fields=["outcome", "processed"])
+        raise ValidationError({"order": "That callback names an order we do not have."})
+
+    payment = order.payments.filter(
+        provider_reference=event.reference, status=Payment.Status.PENDING
+    ).first() or order.payments.filter(status=Payment.Status.PENDING).order_by("-id").first()
+
+    if not event.succeeded:
+        if payment is not None:
+            payment.status = Payment.Status.FAILED
+            payment.save(update_fields=["status"])
+        record.outcome = "failed"
+        record.processed = True
+        record.save(update_fields=["outcome", "processed"])
+        return {"status": "failed", "event_id": event.event_id, "order": order.id}
+
+    try:
+        mark_order_paid(order, method=payment.method if payment else None,
+                        provider_reference=event.reference)
+    except ValidationError as exc:
+        # already paid by an earlier callback: not an error, just nothing to do
+        record.outcome = "already_paid"
+        record.processed = True
+        record.save(update_fields=["outcome", "processed"])
+        return {"status": "already_paid", "event_id": event.event_id, "order": order.id}
+
+    record.outcome = "paid"
+    record.processed = True
+    record.save(update_fields=["outcome", "processed"])
+    return {"status": "paid", "event_id": event.event_id, "order": order.id}
+
+
+def refund_order(order: Order, amount=None, reason: str = "", by: User = None) -> dict:
+    """Give the buyer their money back and reverse the split in the ledger.
+
+    The provider is asked first; the ledger rows are written only if it says
+    yes. Every reversal carries its own unique reference, so a repeated call
+    cannot refund twice.
+    """
+    from .payments import PaymentProviderError, get_provider
+
+    payment = order.payments.filter(status=Payment.Status.PAID).order_by("-id").first()
+    if payment is None:
+        raise ValidationError({"order": "Nothing was paid on this order."})
+
+    total = money(payment.amount if amount is None else amount)
+    already = money(order.refunded_total)
+    if already + total > money(order.total):
+        raise ValidationError({"amount": "That is more than the order is worth."})
+
+    reference = f"order:{order.id}:refund:{payment.id}"
+    if Transaction.objects.filter(reference=reference).exists():
+        raise ValidationError({"order": "This order was already refunded."})
+
+    provider = get_provider(payment.provider or None)
+    try:
+        result = provider.refund(payment, total)
+    except PaymentProviderError as exc:
+        raise ValidationError({"provider": str(exc)})
+    if not result.ok:
+        raise ValidationError({"provider": result.message or "The gateway refused the refund."})
+
+    with db_transaction.atomic():
+        platform = platform_wallet()
+        # the split is clawed back first: the stores and the rider give their
+        # share back to the platform, then the platform returns the whole total
+        for sub in order.sub_orders.exclude(status__in=VOID):
+            store_wallet = wallet_for(sub.store.owner)
+            amount_back = money(sub.goods_total)
+            if amount_back <= ZERO:
+                continue
+            store_wallet.debit(
+                amount_back,
+                Transaction.Kind.STORE_EARNING,
+                order=order,
+                note=f"Store earning reversed for order #{order.id}",
+                reference=f"suborder:{sub.id}:store_earning:refund",
+            )
+            platform.credit(
+                amount_back,
+                Transaction.Kind.STORE_EARNING,
+                order=order,
+                note=f"Store share clawed back for order #{order.id}",
+                reference=f"suborder:{sub.id}:store_earning:refund:platform",
+            )
+
+        delivery = getattr(order, "delivery", None)
+        if delivery is not None and delivery.driver_id:
+            rider_wallet = wallet_for(delivery.driver)
+            rider_share = money(delivery.fee)
+            if rider_share > ZERO:
+                rider_wallet.debit(
+                    rider_share,
+                    Transaction.Kind.RIDER_EARNING,
+                    order=order,
+                    note=f"Rider earning reversed for order #{order.id}",
+                    reference=f"order:{order.id}:rider_earning:refund",
+                )
+                platform.credit(
+                    rider_share,
+                    Transaction.Kind.RIDER_EARNING,
+                    order=order,
+                    note=f"Rider share clawed back for order #{order.id}",
+                    reference=f"order:{order.id}:rider_earning:refund:platform",
+                )
+
+        platform.debit(
+            total,
+            Transaction.Kind.REFUND,
+            order=order,
+            note=f"Refund for order #{order.id}",
+            reference=reference,
+        )
+
+        order.refunded_total = already + total
+        payment.status = Payment.Status.REFUNDED
+        payment.save(update_fields=["status"])
+        order.save(update_fields=["refunded_total", "updated_at"])
+        refresh_order_status(order)
+
+    order.refresh_from_db()
+    return {
+        "order": order.id,
+        "amount": money_str(total),
+        "provider": provider.name,
+        "provider_reference": result.reference,
+        "message": result.message,
+        "refunded_total": money_str(order.refunded_total),
+    }
