@@ -321,8 +321,11 @@ Money is returned as a string (`"235.00"`), never as a float.
 | GET | `/api/stores/?city=<id or slug>` | public | active stores in a city |
 | POST | `/api/stores/` | seller | create a store (owner is the caller) |
 | GET | `/api/stores/<id>/` | logged in | one store |
+| PATCH | `/api/stores/<id>/` | its owner | edit name, address, open/closed |
 | GET | `/api/products/?city=&store=&q=` | public | products sold in a city |
 | POST | `/api/products/new/` | seller | add a product to their store |
+| GET | `/api/products/<id>/` | seller | one product |
+| PATCH | `/api/products/<id>/` | seller | change price or availability |
 | POST | `/api/orders/` | buyer | create an order from a cart |
 | GET | `/api/orders/?status=` | logged in | the orders you are allowed to see |
 | GET | `/api/orders/<id>/` | participant | one order with sub-orders, items, split |
@@ -330,10 +333,12 @@ Money is returned as a string (`"235.00"`), never as a float.
 | GET | `/api/orders/<id>/split/` | participant | who gets what |
 | POST | `/api/orders/<id>/assign-driver/` | admin | give the order to a rider |
 | POST | `/api/orders/<id>/rate/` | participant | rate, then close the order |
+| GET | `/api/sub-orders/?store=&status=` | participant | the slices you may see |
 | GET | `/api/sub-orders/<id>/` | participant | one store's slice |
 | POST | `/api/sub-orders/<id>/advance/` | store owner | `{"status": "accepted"}` then `ready` |
 | POST | `/api/sub-orders/<id>/reject/` | store owner | reject; that slice is refunded |
-| POST | `/api/deliveries/<id>/deliver/` | assigned driver | drop off; store and rider get paid |
+| POST | `/api/deliveries/<id>/deliver/` | assigned rider | drop off; store and rider get paid |
+| GET | `/api/seller/dashboard/` | seller | their store, today's orders, revenue, wallet |
 
 ### A full walk through, with curl
 
@@ -389,10 +394,35 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/auth/request-otp/ 
 `app/` is the mobile app: phone login, city, stores, products, cart, checkout and
 order tracking. It is a buyer-only first pass.
 
+The app is role-aware. After login it asks `/auth/me/` and opens the right side:
+
+```
+seller  ->  store dashboard  ->  orders (accept / reject, countdown)
+                             ->  products (price, availability, add)
+
+buyer   ->  city picker  ->  store list  ->  store shelf  ->  cart
+        ->  checkout  ->  order screen (refreshes every 5 s)
+
+driver  ->  placeholder: the rider screens are the next piece
+```
+
+The buyer flow:
+
 ```
 login (request code -> verify)  ->  city picker  ->  store list  ->  store shelf
    ->  cart (grouped by store, goods + 5 + 30)  ->  checkout  ->  order screen
 ```
+
+The seller flow:
+
+- **Store dashboard**: the store's name, city and an open/closed switch that
+  writes back to the API, the wallet balance, and today's numbers (orders, live,
+  waiting for your answer, delivered, earned today, still pending).
+- **Orders**: the store's own slices with the state, the items, the buyer's name
+  and note, and accept / reject. A slice waiting for an answer shows a live
+  countdown to its accept deadline, because the server refunds it after 15
+  minutes whether or not the store looked.
+- **Products**: list, add, edit the price, switch availability on and off.
 
 The order screen shows each store's slice with its state and refreshes every five
 seconds, so the buyer watches a store accept and the rider pick up without
@@ -461,9 +491,11 @@ the Django console.
 Verified in the sandbox with Flutter 3.50.3 and Dart 3.14.3:
 
 - `flutter analyze` -> **No issues found!**
-- `flutter test` -> **13 tests, all passed** (cart maths, the 3-store limit,
-  phone normalisation, and two widget tests: no stored token lands on the login
-  screen, a stored token is checked against `/me` and lands on the city list).
+- `flutter test` -> **19 tests, all passed**: cart maths, the 3-store limit,
+  phone normalisation, role routing (seller -> dashboard, buyer -> cities,
+  driver -> placeholder), accept and reject through the real endpoints, and the
+  two earlier widget tests (no token -> login screen; stored token -> `/me` then
+  the city list).
 - `flutter build bundle` -> built, `build/flutter_assets` produced.
 
 Not verified: the Android APK, and the app on a real device or emulator. I
@@ -504,8 +536,10 @@ Additive migrations only, no model rewrite.
 - **Ratings affecting anything.** Stored, never averaged, nobody suspended.
 - **Subscription billing.** The model exists with plans and dates; nothing
   charges or expires it.
-- **Seller and rider screens.** The Flutter app in `app/` is the buyer side
-  only: no store dashboard, no rider app.
+- **The rider app.** The app shows a rider a placeholder; delivery confirmation
+  and rider earnings are only reachable through the API today.
+- **Store setup from the app.** A seller gets a store from the admin or the API;
+  the app can edit it but not create it.
 - **Deployment.** No Docker, no gunicorn config, no settings split, `DEBUG=True`,
   a throwaway `SECRET_KEY`, `ALLOWED_HOSTS = ["*"]`. All of that must change
   before this is exposed to the internet. `HTTPS` and `SECURE_*` settings are

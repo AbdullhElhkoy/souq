@@ -16,6 +16,9 @@ urlpatterns = [
     path("stores/<int:pk>/", views.StoreDetailView.as_view(), name="store-detail"),
     path("products/", views.ProductListView.as_view(), name="product-list"),
     path("products/new/", views.ProductCreateView.as_view(), name="product-create"),
+    path("products/<int:pk>/", views.ProductDetailView.as_view(), name="product-detail"),
+    # seller
+    path("seller/dashboard/", views.SellerDashboardView.as_view(), name="seller-dashboard"),
     # orders
     path("orders/", views.OrderListCreateView.as_view(), name="order-list"),
     path("orders/<int:pk>/", views.OrderDetailView.as_view(), name="order-detail"),
@@ -27,6 +30,7 @@ urlpatterns = [
         name="order-assign-driver",
     ),
     path("orders/<int:pk>/rate/", views.OrderRateView.as_view(), name="order-rate"),
+    path("sub-orders/", views.SubOrderListView.as_view(), name="sub-order-list"),
     path("sub-orders/<int:pk>/", views.SubOrderDetailView.as_view(), name="sub-order-detail"),
     path(
         "sub-orders/<int:pk>/advance/",

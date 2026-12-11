@@ -95,6 +95,12 @@ class ApiClient {
             headers: _headers(auth: auth),
             body: body == null ? null : jsonEncode(body),
           );
+        case 'PATCH':
+          return _client.patch(
+            uri,
+            headers: _headers(auth: auth),
+            body: body == null ? null : jsonEncode(body),
+          );
         default:
           throw ArgumentError('Unsupported method $method');
       }
@@ -272,5 +278,99 @@ class ApiClient {
   Future<Order> order(int orderId) async {
     final data = await _send('GET', 'orders/$orderId/') as Map<String, dynamic>;
     return Order.fromJson(data);
+  }
+
+  // -- seller -------------------------------------------------------------
+
+  Future<SellerDashboard> sellerDashboard() async {
+    final data = await _send('GET', 'seller/dashboard/') as Map<String, dynamic>;
+    return SellerDashboard.fromJson(data);
+  }
+
+  Future<List<SubOrder>> subOrders({int? storeId, String? status}) async {
+    final query = <String, String>{};
+    if (storeId != null) query['store'] = '$storeId';
+    if (status != null) query['status'] = status;
+    final data = await _send('GET', 'sub-orders/', query: query) as List<dynamic>;
+    return data
+        .map((item) => SubOrder.fromJson(item as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<SubOrder> acceptSubOrder(int subOrderId) async {
+    final data = await _send(
+      'POST',
+      'sub-orders/$subOrderId/advance/',
+      body: {'status': 'accepted'},
+    ) as Map<String, dynamic>;
+    return SubOrder.fromJson(data['sub_order'] as Map<String, dynamic>);
+  }
+
+  Future<SubOrder> rejectSubOrder(int subOrderId, {String reason = ''}) async {
+    final data = await _send(
+      'POST',
+      'sub-orders/$subOrderId/reject/',
+      body: {'reason': reason},
+    ) as Map<String, dynamic>;
+    return SubOrder.fromJson(data['sub_order'] as Map<String, dynamic>);
+  }
+
+  /// The seller's own catalogue, including items switched off.
+  Future<List<Product>> sellerProducts(int storeId) async {
+    final data = await _send(
+      'GET',
+      'products/',
+      query: {'store': '$storeId'},
+    ) as List<dynamic>;
+    return data
+        .map((item) => Product.fromJson(item as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<Product> updateProduct(
+    int productId, {
+    double? price,
+    bool? isAvailable,
+  }) async {
+    final body = <String, dynamic>{};
+    if (price != null) body['price'] = price.toStringAsFixed(2);
+    if (isAvailable != null) body['is_available'] = isAvailable;
+    final data = await _send(
+      'PATCH',
+      'products/$productId/',
+      body: body,
+    ) as Map<String, dynamic>;
+    return Product.fromJson(data);
+  }
+
+  Future<Product> createProduct({
+    required int storeId,
+    required String name,
+    required double price,
+    String unit = '',
+  }) async {
+    final data = await _send(
+      'POST',
+      'products/new/',
+      body: {
+        'store': storeId,
+        'name': name,
+        'price': price.toStringAsFixed(2),
+        'unit': unit,
+      },
+    ) as Map<String, dynamic>;
+    return Product.fromJson(data);
+  }
+
+  Future<Store> updateStore(int storeId, {bool? isOpen, String? name}) async {
+    final body = <String, dynamic>{};
+    if (isOpen != null) body['is_open'] = isOpen;
+    if (name != null) body['name'] = name;
+    final data = await _send(
+      'PATCH',
+      'stores/$storeId/',
+      body: body,
+    ) as Map<String, dynamic>;
+    return Store.fromJson(data);
   }
 }

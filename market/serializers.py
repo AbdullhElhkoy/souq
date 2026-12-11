@@ -123,6 +123,19 @@ class StoreSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         """A seller always creates their own store; only an admin may name another."""
+        if self.instance is not None and "owner" not in attrs:
+            # editing an existing store: ownership is already settled
+            name = attrs.get("name", self.instance.name)
+            clash = (
+                Store.objects.filter(owner=self.instance.owner, name=name)
+                .exclude(pk=self.instance.pk)
+            )
+            if clash.exists():
+                raise serializers.ValidationError(
+                    {"name": "You already have a store with that name."}
+                )
+            return attrs
+
         request = self.context.get("request")
         caller = getattr(request, "user", None)
         owner = attrs.get("owner")
@@ -195,6 +208,10 @@ class OrderItemSerializer(serializers.ModelSerializer):
 class SubOrderSerializer(serializers.ModelSerializer):
     store_name = serializers.CharField(source="store.name", read_only=True)
     items = OrderItemSerializer(many=True, read_only=True)
+    order_notes = serializers.CharField(source="order.notes", read_only=True)
+    order_status = serializers.CharField(source="order.status", read_only=True)
+    buyer_name = serializers.CharField(source="order.buyer.full_name", read_only=True)
+    buyer_phone = serializers.CharField(source="order.buyer.phone", read_only=True)
 
     class Meta:
         model = SubOrder
@@ -211,6 +228,11 @@ class SubOrderSerializer(serializers.ModelSerializer):
             "accepted_at",
             "ready_at",
             "delivered_at",
+            "created_at",
+            "order_notes",
+            "order_status",
+            "buyer_name",
+            "buyer_phone",
             "items",
         ]
         read_only_fields = fields

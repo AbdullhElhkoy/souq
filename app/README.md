@@ -1,8 +1,14 @@
 # سوق - buyer app (Flutter)
 
-The mobile app for the سوق marketplace. This first pass is the buyer flow only:
-log in with a phone number, pick a city, browse stores, fill a cart, check out,
-and watch the order move.
+The mobile app for the سوق marketplace. Log in with a phone number; the app asks
+the API who you are and opens the right side:
+
+- **seller**: store dashboard (open/closed, today's orders and money), the
+  store's orders with accept / reject and an accept-deadline countdown, and
+  products with price and availability.
+- **buyer**: city, stores, products, cart (3 stores max, goods + 5 + 30), checkout,
+  and an order screen that updates itself.
+- **driver**: a placeholder; the rider screens are the next piece.
 
 The Django API in the parent folder does the real work: prices, the 3-store
 limit, the 5 + 30 EGP fees and the money split all come from the server. The app
@@ -36,14 +42,17 @@ lib/src/api/api_config.dart   base URL + the fee constants shown in the cart
 lib/src/api/api_client.dart   HTTP client, bearer token, one silent refresh on 401
 lib/src/state/session.dart    tokens in SharedPreferences, /me on start
 lib/src/state/cart.dart       cart rules: 3 stores max, goods + 5 + 30
-lib/src/screens/              login, cities, stores, store, cart, checkout, order
+lib/src/screens/              login, cities, stores, store, cart, checkout, order,
+                              seller_home, seller_orders, seller_products, driver_home
 lib/src/widgets/              status chip, error retry
-test/                         cart, phone normalisation, two widget tests
+lib/src/widgets/countdown.dart  the accept-deadline countdown
+test/                         19 tests: cart, phone, role routing, accept/reject
 ```
 
 ## What is not in it yet
 
-- Seller and rider screens (the API supports both; this app is the buyer side).
+- Rider screens (the API supports deliveries; the app shows a placeholder).
+- Creating a store from the app: a seller's store comes from the admin or the API.
 - Address picking at checkout: the order is created without an address.
 - Real payment: "card" is a label; the API records the payment, nothing charges.
 - Rating screen, order history, notifications.

@@ -7,7 +7,10 @@ caller may not see comes back as 404 rather than as a hint that it exists.
 """
 
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Sum
+from django.http import Http404
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied, ValidationError as ApiValidationError
 from rest_framework.permissions import SAFE_METHODS, AllowAny, IsAuthenticated
@@ -16,7 +19,7 @@ from rest_framework.reverse import reverse
 from rest_framework.views import APIView
 
 from . import services
-from .models import City, Delivery, Order, Product, Rating, Store, SubOrder, User
+from .models import ZERO, City, Delivery, Order, Product, Rating, Store, SubOrder, User
 from .permissions import (
     IsAdmin,
     IsBuyerOrAdmin,
@@ -44,6 +47,7 @@ from .serializers import (
     StoreSerializer,
     SubOrderAdvanceSerializer,
     SubOrderSerializer,
+    money_str,
     split_payload,
 )
 
@@ -127,11 +131,24 @@ class StoreListCreateView(APIView):
 
 
 class StoreDetailView(APIView):
+    """GET one store; PATCH it if it is yours (name, open/closed, address...)."""
+
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk):
         store = get_object_or_404(visible_stores(request.user), pk=pk)
         return Response(StoreSerializer(store, context={"request": request}).data)
+
+    def patch(self, request, pk):
+        store = get_object_or_404(visible_stores(request.user), pk=pk)
+        if not is_admin(request.user) and store.owner_id != request.user.id:
+            raise PermissionDenied("That is not your store.")
+        serializer = StoreSerializer(
+            store, data=request.data, partial=True, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
 
 
 class ProductListView(APIView):
@@ -378,3 +395,119 @@ class DeliveryDeliverView(APIView):
                 "order": OrderSerializer(delivery.order, context={"request": request}).data,
             }
         )
+
+
+# ---------------------------------------------------------------------------
+# Seller side
+# ---------------------------------------------------------------------------
+
+
+class SellerDashboardView(APIView):
+    """GET /api/seller/dashboard/ - the seller's store and today's numbers.
+
+    Everything here is derived from rows the seller already owns: their store,
+    their sub-orders, their wallet. No new model.
+    """
+
+    permission_classes = [IsSellerOrAdmin]
+
+    def get(self, request):
+        store = Store.objects.filter(owner=request.user).select_related("city").first()
+        today = timezone.localdate()
+
+        if store is None:
+            return Response(
+                {
+                    "store": None,
+                    "wallet_balance": money_str(ZERO),
+                    "today": {
+                        "orders": 0,
+                        "live": 0,
+                        "awaiting_accept": 0,
+                        "delivered": 0,
+                        "revenue": money_str(ZERO),
+                        "pending_revenue": money_str(ZERO),
+                    },
+                }
+            )
+
+        subs = SubOrder.objects.filter(store=store)
+        live_statuses = [
+            SubOrder.Status.NEW,
+            SubOrder.Status.PAID,
+            SubOrder.Status.ACCEPTED,
+            SubOrder.Status.READY,
+            SubOrder.Status.WITH_DRIVER,
+        ]
+        delivered_statuses = [
+            SubOrder.Status.DELIVERED,
+            SubOrder.Status.CLOSED_AFTER_RATING,
+        ]
+        delivered_today = subs.filter(
+            delivered_at__date=today, status__in=delivered_statuses
+        )
+        live = subs.filter(status__in=live_statuses)
+
+        revenue = delivered_today.aggregate(total=Sum("goods_total"))["total"] or ZERO
+        pending = live.aggregate(total=Sum("goods_total"))["total"] or ZERO
+        wallet = services.wallet_for(store.owner)
+
+        return Response(
+            {
+                "store": StoreSerializer(store, context={"request": request}).data,
+                "wallet_balance": money_str(wallet.balance),
+                "today": {
+                    "orders": subs.filter(created_at__date=today).count(),
+                    "live": live.count(),
+                    "awaiting_accept": subs.filter(status=SubOrder.Status.PAID).count(),
+                    "delivered": delivered_today.count(),
+                    "revenue": money_str(revenue),
+                    "pending_revenue": money_str(pending),
+                },
+            }
+        )
+
+
+class SubOrderListView(APIView):
+    """GET /api/sub-orders/?store=<id>&status=<state>
+
+    The slices the caller may see: a seller's own, a buyer's order's, a rider's
+    deliveries, everything for the platform.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        subs = visible_sub_orders(request.user)
+        store = request.query_params.get("store")
+        if store and store.isdigit():
+            subs = subs.filter(store_id=store)
+        status_filter = request.query_params.get("status")
+        if status_filter:
+            subs = subs.filter(status=status_filter)
+        subs = subs.order_by("-created_at")[:100]
+        return Response(SubOrderSerializer(subs, many=True).data)
+
+
+class ProductDetailView(APIView):
+    """GET or PATCH one product. Only its store's owner (or the platform)."""
+
+    permission_classes = [IsSellerOrAdmin]
+
+    def _product(self, request, pk):
+        product = get_object_or_404(Product.objects.select_related("store"), pk=pk)
+        if not is_admin(request.user) and product.store.owner_id != request.user.id:
+            raise Http404("No product here.")
+        return product
+
+    def get(self, request, pk):
+        return Response(ProductSerializer(self._product(request, pk)).data)
+
+    def patch(self, request, pk):
+        product = self._product(request, pk)
+        serializer = ProductSerializer(
+            product, data=request.data, partial=True, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)

@@ -4,7 +4,9 @@ import 'package:provider/provider.dart';
 import 'src/api/api_client.dart';
 import 'src/api/api_config.dart';
 import 'src/screens/city_screen.dart';
+import 'src/screens/driver_home_screen.dart';
 import 'src/screens/login_screen.dart';
+import 'src/screens/seller_home_screen.dart';
 import 'src/state/cart.dart';
 import 'src/state/session.dart';
 
@@ -55,7 +57,9 @@ class _SouqAppState extends State<SouqApp> {
   }
 }
 
-/// Splash while the stored token is checked, then login or the city picker.
+/// Splash while the stored token is checked, then the screen for the role the
+/// API reports: a seller gets the store dashboard, a rider the placeholder, a
+/// buyer the shopping flow.
 class _Root extends StatelessWidget {
   const _Root();
 
@@ -65,6 +69,16 @@ class _Root extends StatelessWidget {
     if (session.restoring) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
-    return session.isSignedIn ? const CityScreen() : const LoginScreen();
+    final user = session.user;
+    if (user == null) return const LoginScreen();
+
+    switch (user.role) {
+      case 'seller':
+        return const SellerHomeScreen();
+      case 'driver':
+        return const DriverHomeScreen();
+      default:
+        return const CityScreen();
+    }
   }
 }

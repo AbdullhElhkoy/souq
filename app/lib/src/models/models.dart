@@ -32,6 +32,7 @@ class Store {
     required this.name,
     required this.cityId,
     required this.isOpen,
+    this.cityName = '',
     this.addressText = '',
   });
 
@@ -39,6 +40,7 @@ class Store {
   final String name;
   final int cityId;
   final bool isOpen;
+  final String cityName;
   final String addressText;
 
   factory Store.fromJson(Map<String, dynamic> json) => Store(
@@ -46,6 +48,7 @@ class Store {
         name: json['name'] as String,
         cityId: json['city'] as int,
         isOpen: json['is_open'] as bool? ?? true,
+        cityName: json['city_name'] as String? ?? '',
         addressText: json['address_text'] as String? ?? '',
       );
 }
@@ -58,6 +61,7 @@ class Product {
     required this.name,
     required this.price,
     this.unit = '',
+    this.isAvailable = true,
   });
 
   final int id;
@@ -66,6 +70,7 @@ class Product {
   final String name;
   final double price;
   final String unit;
+  final bool isAvailable;
 
   factory Product.fromJson(Map<String, dynamic> json) => Product(
         id: json['id'] as int,
@@ -74,6 +79,7 @@ class Product {
         name: json['name'] as String,
         price: _money(json['price']),
         unit: json['unit'] as String? ?? '',
+        isAvailable: json['is_available'] as bool? ?? true,
       );
 }
 
@@ -127,6 +133,10 @@ class SubOrder {
     this.refundedAmount = 0,
     this.rejectionReason = '',
     this.items = const [],
+    this.acceptDeadline,
+    this.orderNotes = '',
+    this.buyerName = '',
+    this.buyerPhone = '',
   });
 
   final int id;
@@ -136,6 +146,12 @@ class SubOrder {
   final double refundedAmount;
   final String rejectionReason;
   final List<OrderItem> items;
+
+  /// When the store has to answer before the server refunds the slice.
+  final DateTime? acceptDeadline;
+  final String orderNotes;
+  final String buyerName;
+  final String buyerPhone;
 
   factory SubOrder.fromJson(Map<String, dynamic> json) => SubOrder(
         id: json['id'] as int,
@@ -147,9 +163,18 @@ class SubOrder {
         items: (json['items'] as List<dynamic>? ?? const [])
             .map((e) => OrderItem.fromJson(e as Map<String, dynamic>))
             .toList(),
+        acceptDeadline: json['accept_deadline'] == null
+            ? null
+            : DateTime.tryParse(json['accept_deadline'] as String)?.toLocal(),
+        orderNotes: json['order_notes'] as String? ?? '',
+        buyerName: json['buyer_name'] as String? ?? '',
+        buyerPhone: json['buyer_phone'] as String? ?? '',
       );
 
   bool get isVoid => status == 'rejected' || status == 'refunded';
+
+  /// True while the store still owes an answer.
+  bool get awaitsAnswer => status == 'paid';
 }
 
 class OrderSplitLine {
@@ -209,6 +234,46 @@ class Order {
           .toList(),
       riderTotal: _money(splitJson['rider_total']),
       platformTotal: _money(splitJson['platform_total']),
+    );
+  }
+}
+
+
+/// What the seller home shows: their store and today's numbers.
+class SellerDashboard {
+  const SellerDashboard({
+    required this.store,
+    required this.walletBalance,
+    required this.ordersToday,
+    required this.live,
+    required this.awaitingAccept,
+    required this.delivered,
+    required this.revenue,
+    required this.pendingRevenue,
+  });
+
+  final Store? store;
+  final double walletBalance;
+  final int ordersToday;
+  final int live;
+  final int awaitingAccept;
+  final int delivered;
+  final double revenue;
+  final double pendingRevenue;
+
+  factory SellerDashboard.fromJson(Map<String, dynamic> json) {
+    final store = json['store'];
+    final today = json['today'] as Map<String, dynamic>? ?? const {};
+    return SellerDashboard(
+      store:
+          store == null ? null : Store.fromJson(store as Map<String, dynamic>),
+      walletBalance: _money(json['wallet_balance']),
+      ordersToday: today['orders'] as int? ?? 0,
+      live: today['live'] as int? ?? 0,
+      awaitingAccept: today['awaiting_accept'] as int? ?? 0,
+      delivered: today['delivered'] as int? ?? 0,
+      revenue: _money(today['revenue']),
+      pendingRevenue: _money(today['pending_revenue']),
     );
   }
 }
