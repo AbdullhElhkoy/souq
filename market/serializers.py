@@ -1,4 +1,4 @@
-"""DRF serializers for the scaffold API."""
+"""DRF serializers for the API."""
 
 from decimal import Decimal
 
@@ -18,6 +18,7 @@ from .models import (
     SubOrder,
     User,
 )
+from .permissions import is_admin, order_participant_ids
 
 
 def money_str(value) -> str:
@@ -45,6 +46,44 @@ def split_payload(order) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+
+
+class UserSerializer(serializers.ModelSerializer):
+    role_display = serializers.CharField(source="get_role_display", read_only=True)
+
+    class Meta:
+        model = User
+        fields = [
+            "id",
+            "phone",
+            "full_name",
+            "email",
+            "role",
+            "role_display",
+            "city",
+            "is_staff",
+            "date_joined",
+        ]
+        read_only_fields = fields
+
+
+class RequestOTPSerializer(serializers.Serializer):
+    phone = serializers.CharField(max_length=20)
+
+
+class VerifyOTPSerializer(serializers.Serializer):
+    phone = serializers.CharField(max_length=20)
+    code = serializers.CharField(max_length=12)
+
+
+# ---------------------------------------------------------------------------
+# Catalogue
+# ---------------------------------------------------------------------------
+
+
 class CitySerializer(serializers.ModelSerializer):
     class Meta:
         model = City
@@ -55,6 +94,10 @@ class CitySerializer(serializers.ModelSerializer):
 class StoreSerializer(serializers.ModelSerializer):
     owner_name = serializers.CharField(source="owner.full_name", read_only=True)
     city_name = serializers.CharField(source="city.name", read_only=True)
+    # optional: a seller's own store is filled in from the request
+    owner = serializers.PrimaryKeyRelatedField(
+        queryset=User.objects.all(), required=False, allow_null=True
+    )
 
     class Meta:
         model = Store
@@ -74,13 +117,33 @@ class StoreSerializer(serializers.ModelSerializer):
             "is_open",
         ]
         read_only_fields = ["id"]
+        # the (owner, name) uniqueness is checked in validate() below, because the
+        # auto validator would demand `owner` in the payload and it comes from the request
+        validators = []
 
-    def validate_owner(self, owner):
+    def validate(self, attrs):
+        """A seller always creates their own store; only an admin may name another."""
+        request = self.context.get("request")
+        caller = getattr(request, "user", None)
+        owner = attrs.get("owner")
+        if owner is None:
+            owner = caller
+        if owner is None:
+            raise serializers.ValidationError({"owner": "A store needs an owner."})
+        if not is_admin(caller) and caller is not None and owner.id != caller.id:
+            raise serializers.ValidationError({"owner": "You can only create your own store."})
         if owner.role != User.Role.SELLER:
             raise serializers.ValidationError(
-                "Store owners need the 'seller' role. Update the user's role first."
+                {"owner": "Store owners need the 'seller' role."}
             )
-        return owner
+        name = attrs.get("name") or getattr(self.instance, "name", "")
+        clash = Store.objects.filter(owner=owner, name=name)
+        if self.instance is not None:
+            clash = clash.exclude(pk=self.instance.pk)
+        if clash.exists():
+            raise serializers.ValidationError({"name": "You already have a store with that name."})
+        attrs["owner"] = owner
+        return attrs
 
 
 class ProductSerializer(serializers.ModelSerializer):
@@ -102,12 +165,24 @@ class ProductSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id"]
 
+    def validate_store(self, store):
+        request = self.context.get("request")
+        caller = getattr(request, "user", None)
+        if caller is not None and not is_admin(caller) and store.owner_id != caller.id:
+            raise serializers.ValidationError("That store is not yours.")
+        return store
+
 
 class AddressSerializer(serializers.ModelSerializer):
     class Meta:
         model = Address
         fields = ["id", "user", "label", "line1", "details", "city", "latitude", "longitude", "is_default"]
         read_only_fields = ["id"]
+
+
+# ---------------------------------------------------------------------------
+# Orders
+# ---------------------------------------------------------------------------
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
@@ -216,9 +291,8 @@ class OrderLineSerializer(serializers.Serializer):
 
 
 class OrderCreateSerializer(serializers.Serializer):
-    """Cart in, order out. Grouping by store and pricing happen in services."""
+    """Cart in, order out. The buyer is whoever is logged in."""
 
-    buyer = serializers.PrimaryKeyRelatedField(queryset=User.objects.all())
     city = serializers.PrimaryKeyRelatedField(queryset=City.objects.all())
     address = serializers.PrimaryKeyRelatedField(
         queryset=Address.objects.all(), required=False, allow_null=True
@@ -231,7 +305,7 @@ class OrderCreateSerializer(serializers.Serializer):
 
     def create(self, validated_data):
         return services.create_order(
-            buyer=validated_data["buyer"],
+            buyer=self.context["buyer"],
             city=validated_data["city"],
             lines=validated_data["items"],
             address=validated_data.get("address"),
@@ -261,13 +335,16 @@ class RatingSerializer(serializers.ModelSerializer):
     class Meta:
         model = Rating
         fields = ["id", "order", "rater", "ratee", "store", "driver", "score", "comment"]
-        read_only_fields = ["id"]
+        read_only_fields = ["id", "rater"]
 
     def validate(self, attrs):
         order = attrs["order"]
-        if attrs["rater"].id not in (order.buyer_id,):
-            # stores and riders rate buyers too; keep the door open but be explicit
-            pass
-        if attrs["rater"].id == attrs["ratee"].id:
-            raise serializers.ValidationError("You cannot rate yourself.")
+        ratee = attrs["ratee"]
+        caller = self.context["request"].user
+        if ratee.id == caller.id:
+            raise serializers.ValidationError({"ratee": "You cannot rate yourself."})
+        if not is_admin(caller) and caller.id not in order_participant_ids(order):
+            raise serializers.ValidationError({"order": "That order is not yours."})
+        if ratee.id not in order_participant_ids(order):
+            raise serializers.ValidationError({"ratee": "That person is not part of this order."})
         return attrs

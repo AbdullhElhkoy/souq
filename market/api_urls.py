@@ -1,14 +1,22 @@
 from django.urls import path
+from rest_framework_simplejwt.views import TokenRefreshView
 
-from . import views
+from . import auth_views, views
 
 urlpatterns = [
-    path("", views.ApiRoot.as_view(), name="api-root"),
+    # auth
+    path("", views.ApiRootView.as_view(), name="api-root"),
+    path("auth/request-otp/", auth_views.RequestOTPView.as_view(), name="auth-request-otp"),
+    path("auth/verify-otp/", auth_views.VerifyOTPView.as_view(), name="auth-verify-otp"),
+    path("auth/refresh/", TokenRefreshView.as_view(), name="auth-refresh"),
+    path("auth/me/", auth_views.MeView.as_view(), name="auth-me"),
+    # catalogue
     path("cities/", views.CityListView.as_view(), name="city-list"),
     path("stores/", views.StoreListCreateView.as_view(), name="store-list"),
     path("stores/<int:pk>/", views.StoreDetailView.as_view(), name="store-detail"),
     path("products/", views.ProductListView.as_view(), name="product-list"),
     path("products/new/", views.ProductCreateView.as_view(), name="product-create"),
+    # orders
     path("orders/", views.OrderListCreateView.as_view(), name="order-list"),
     path("orders/<int:pk>/", views.OrderDetailView.as_view(), name="order-detail"),
     path("orders/<int:pk>/pay/", views.OrderPayView.as_view(), name="order-pay"),

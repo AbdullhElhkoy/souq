@@ -290,6 +290,11 @@ def _next_status(current):
     return flow[index + 1]
 
 
+def next_sub_order_status(sub_order: SubOrder):
+    """The one state a sub-order may move to next (public wrapper for views)."""
+    return _next_status(sub_order.status)
+
+
 def set_sub_order_status(sub_order: SubOrder, new_status: str):
     """Move a sub-order exactly one step forward, applying the side effects."""
     new_status = SubOrder.Status(new_status)

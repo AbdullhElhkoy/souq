@@ -14,6 +14,7 @@ from .models import (
     Order,
     OrderItem,
     Payment,
+    PhoneOTP,
     Product,
     Rating,
     Settlement,
@@ -47,6 +48,18 @@ class UserAdmin(BaseUserAdmin):
             },
         ),
     )
+
+
+@admin.register(PhoneOTP)
+class PhoneOTPAdmin(admin.ModelAdmin):
+    list_display = ("phone", "purpose", "attempts", "expires_at", "consumed_at", "created_at")
+    list_filter = ("purpose", "created_at")
+    search_fields = ("phone",)
+    readonly_fields = ("code_hash", "created_at", "updated_at")
+    date_hierarchy = "created_at"
+
+    def has_add_permission(self, request):
+        return False
 
 
 @admin.register(City)

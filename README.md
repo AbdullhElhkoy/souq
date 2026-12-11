@@ -1,34 +1,40 @@
-# سوق (Souq) - hyperlocal marketplace scaffold
+# سوق (Souq) - hyperlocal marketplace
 
-A Django + DRF first pass at the marketplace you described: buyers order from
-up to 3 local stores in one cart, one delivery rider fulfils the order, and the
+A Django + DRF backend for the marketplace you described: buyers order from up
+to 3 local stores in one cart, one delivery rider fulfils the order, and the
 money is split between store, rider and the platform.
 
-This is a working scaffold, not a finished app. It runs on SQLite, it has no
-login yet, and it has no payment gateway. Everything else in the spec - the
-models, the order states, the pricing, the ledger - is implemented and tested.
+Login is a phone number and a one-time code. There is no password anywhere.
+
+It runs on SQLite, it has no real payment gateway and it sends no real SMS yet.
+Everything else in the spec - the models, the order states, the pricing, the
+ledger, and now the auth layer - is implemented and tested.
 
 ---
 
 ## What runs right now
 
 ```
-manage.py / config/        project settings (SQLite, Africa/Cairo, EGP rules)
-market/models.py           15 models: User, City, Store, Product, Address, Order,
+manage.py / config/        settings (SQLite, Africa/Cairo, EGP rules, JWT, OTP)
+market/models.py           16 models: User, City, Store, Product, Address, Order,
                            SubOrder, OrderItem, Delivery, Payment, Wallet,
-                           Transaction, Settlement, Rating, Subscription
+                           Transaction, Settlement, Rating, Subscription, PhoneOTP
 market/services.py         pricing, order state machine, refunds, ledger
-market/serializers.py      DRF serializers
-market/views.py            the API
+market/otp.py              issuing and checking login codes, rate limits
+market/sms.py              pluggable SMS backends (console in development)
+market/permissions.py      who may do what, and the querysets each role can see
+market/auth_views.py       request-otp, verify-otp, me
+market/views.py            the rest of the API
 market/admin.py            every model registered in /admin/
-market/tests/              34 tests
-market/management/commands/seed_demo.py, expire_suborders.py
+market/tests/              71 tests
+market/management/commands/ seed_demo, expire_suborders, purge_otps
 ```
 
 ### Roles
 
 One `User` table, one `role` field: `buyer`, `seller`, `driver`, `admin`.
-Login is by phone number (`USERNAME_FIELD = "phone"`).
+The identity is the phone number (`USERNAME_FIELD = "phone"`), stored in
+international format, e.g. `+201001234567`.
 
 ### Order states
 
@@ -38,19 +44,18 @@ Per sub-order, in this order:
 new -> paid -> accepted -> ready -> with_driver -> delivered -> closed_after_rating
 ```
 
-- `accepted`, `ready` are the store's steps.
+- `accepted`, `ready` are the store's steps, and only that store can take them.
 - `with_driver` happens when the platform assigns a rider.
 - `delivered` when the rider confirms drop-off. Store money and rider money are
   released at this point.
-- `closed_after_rating` once the buyer rates.
+- `closed_after_rating` once the order has been rated.
 
 Two states sit outside the flow, for a store that says no or times out:
 `rejected`, then `refunded`. A rejected slice is refunded on its own and the
 rest of the order keeps going.
 
-The order itself shows the least advanced live slice (`new`, `paid`, ...), or
-`closed_after_rating` when every slice is closed, or `cancelled` when every
-slice was refunded.
+The order itself shows the least advanced live slice, or `closed_after_rating`
+when every slice is closed, or `cancelled` when every slice was refunded.
 
 ### Pricing
 
@@ -59,37 +64,133 @@ slice was refunded.
 - delivery = **30 EGP per order** (one rider, up to 3 stores)
 - max **3 stores** per cart
 
-Change the numbers in `config/settings.py` (`PLATFORM_FEE_EGP`,
-`DELIVERY_FEE_EGP`, `MAX_STORES_PER_ORDER`, `STORE_ACCEPT_TIMEOUT_MINUTES`).
-They are read by `market/services.py`, not hard-coded in the views.
+Numbers live in `config/settings.py` (`PLATFORM_FEE_EGP`, `DELIVERY_FEE_EGP`,
+`MAX_STORES_PER_ORDER`, `STORE_ACCEPT_TIMEOUT_MINUTES`) and are read by
+`market/services.py`, not hard-coded in the views.
 
 ### Where the money goes
 
 Everything the buyer pays lands in the platform account first (a real `User`
 with role `admin`, phone from `PLATFORM_PHONE`). The split is an internal
 ledger: one `Wallet` per store owner, per rider, and one for the platform.
-Every movement is a `Transaction` row with a balance after it.
+Every movement is a `Transaction` row with a `balance_after`.
 
 For a 235 EGP order (200 goods + 5 + 30):
 
-| Step | Platform wallet | Store A | Store B | Rider |
+| Step | Platform | Store A | Store B | Rider |
 |---|---|---|---|---|
 | buyer pays | +235 | 0 | 0 | 0 |
 | order delivered | -200 -30 | +80 | +120 | +30 |
 | **ends at** | **5** | **80** | **120** | **30** |
 
 Ledger rows carry a `reference` like `suborder:12:store_earning`, so a repeated
-call can never pay a store or a rider twice.
+call can never pay a store or a rider twice. `Settlement` is the payout record;
+`services.settle_wallet(user)` clears a wallet into a paid settlement.
 
-`Settlement` is the payout record. `services.settle_wallet(user)` clears a
-wallet into a paid settlement; a cron job can call it for every store and rider
-each week. That scheduling is not built.
+---
+
+## Login: phone + one-time code
+
+### The flow
+
+```
+POST /api/auth/request-otp/   {"phone": "+201001234567"}
+      -> 200 {"detail": "Code sent.", "phone": ..., "expires_in": 300, "resend_after": 60}
+
+POST /api/auth/verify-otp/    {"phone": "+201001234567", "code": "123456"}
+      -> 200 {"access": "...", "refresh": "...", "created": false, "user": {...}}
+
+GET  /api/auth/me/            Authorization: Bearer <access>
+      -> 200 {"id": 3, "phone": ..., "role": "seller", ...}
+
+POST /api/auth/refresh/       {"refresh": "..."}
+      -> 200 {"access": "..."}
+```
+
+The response to `request-otp` never contains the code, not even in development.
+
+The first successful login creates the account with the `buyer` role
+(`OTP_AUTO_CREATE_USERS`, on by default). A seller or driver account is created
+by the platform, then logs in the same way and keeps its role.
+
+### The code itself
+
+| Rule | Value | Setting |
+|---|---|---|
+| Length | 6 digits | `OTP_CODE_LENGTH` |
+| Lifetime | 5 minutes | `OTP_TTL_SECONDS` |
+| Wrong guesses allowed | 5, then the code is dead | `OTP_MAX_ATTEMPTS` |
+| Resend cooldown | one code per 60 seconds per phone | `OTP_RESEND_COOLDOWN_SECONDS` |
+| Hourly cap | 5 codes per phone per hour | `OTP_MAX_PER_WINDOW`, `OTP_WINDOW_MINUTES` |
+
+- The code is stored **hashed** (Django's PBKDF2 hasher), never in the clear.
+- A code is single use: the row is marked consumed and a replay is refused.
+- Every request inside the cooldown returns **429** with a `Retry-After` header.
+- Attempts are counted with a plain `UPDATE`, outside the failing transaction,
+  so a wrong guess always increments the counter.
+- `manage.py purge_otps --days 1` clears old rows; point cron at it.
+
+### Why JWT (SimpleJWT) and not DRF's TokenAuthentication
+
+The client is the Flutter app from your architecture, on mobile networks:
+
+- **Short access token (60 min) + long refresh token (30 days).** A stolen access
+  token expires on its own; a DRF `Token` never does and cannot be rotated.
+- **No database hit per request.** DRF tokens are a row lookup on every call;
+  a JWT is checked by signature. With riders polling deliveries this matters.
+- **Refresh rotation is available** later (`ROTATE_REFRESH_TOKENS` plus
+  `token_blacklist`) without changing the client contract.
+
+DRF `TokenAuthentication` would have been less code, but it has no expiry and no
+refresh, which is the wrong shape for a phone app that stays logged in for
+months. The trade-off is honest: JWTs cannot be revoked before they expire until
+the blacklist app is switched on, so `logout` is currently "drop the token on
+the device" (see the list at the end).
+
+`SessionAuthentication` stays enabled too, so the browsable API and `/admin/`
+work in a browser.
+
+### Sending the code: pluggable SMS, no gateway yet
+
+`SMS_BACKEND` picks the backend (`market/sms.py`):
+
+- `ConsoleSMSBackend` - the default. Prints the message to the runserver console
+  and the log. **No SMS leaves the machine.**
+- `LocmemSMSBackend` - keeps messages in memory; used by the tests.
+- `UnconfiguredGatewaySMSBackend` - placeholder that raises, so a production
+  deploy fails loudly instead of silently dropping codes.
+
+To go live: write a backend class in `market/sms.py` that calls the provider
+(Vodafone Egypt SMS API, Twilio, Vonage, Msegat, ...), keep the key in an
+environment variable, and set `SMS_BACKEND` to it. There is a TODO at the top of
+that file. No provider account was created.
+
+### Permissions
+
+Closed by default: `DEFAULT_PERMISSION_CLASSES` is `IsAuthenticated`, and only
+the catalogue reads and the two OTP endpoints opt out.
+
+| What | Buyer | Seller | Driver | Admin |
+|---|---|---|---|---|
+| Browse cities, stores, products | yes | yes (own catalogue) | yes | yes |
+| Create a store / a product | no | own store only | no | any |
+| Place an order | own orders | no | no | on behalf |
+| Read an order | own | orders with their slice | orders assigned to them | all |
+| Pay | own order | no | no | yes |
+| Accept / reject a sub-order | no | own slice only | no | yes |
+| Move a slice past `ready` | no | no | no | yes |
+| Assign a driver | no | no | no | yes |
+| Confirm delivery | no | no | own delivery only | yes |
+| See the split | own order | their order | their order | all |
+
+Rows a caller may not see come back as **404**, not 403, so the API never
+confirms that an order or a store exists.
 
 ---
 
 ## Run it
 
-Python 3.10+ is fine (tested on 3.10 and Django 5.2 / DRF 3.18).
+Python 3.10+ (tested on 3.10 with Django 5.2, DRF 3.18, SimpleJWT 5.5).
 
 ### Windows (PowerShell)
 
@@ -99,7 +200,6 @@ py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 python manage.py migrate
-python manage.py createsuperuser
 python manage.py seed_demo
 python manage.py runserver
 ```
@@ -119,17 +219,60 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python manage.py migrate
-python manage.py createsuperuser
 python manage.py seed_demo
 python manage.py runserver
 ```
 
-Then open:
+Then open http://127.0.0.1:8000/api/ for the API index and
+http://127.0.0.1:8000/admin/ for the back office.
 
-- API root: http://127.0.0.1:8000/api/
-- Admin: http://127.0.0.1:8000/admin/ (the superuser you just created)
+The admin needs a staff user, and a phone number is the login:
 
-`createsuperuser` asks for a phone number instead of a username.
+```bash
+python manage.py createsuperuser    # asks for a phone number, not a username
+```
+
+### Logging in locally, step by step
+
+`seed_demo` creates these accounts (no passwords; they log in by code):
+
+| Role | Phone |
+|---|---|
+| Buyer | +201000000100 |
+| Driver | +201000000001 |
+| Sellers | +201000000002, +201000000003 |
+
+1. Start the server and watch its console.
+2. Ask for a code:
+
+   ```bash
+   curl -X POST http://127.0.0.1:8000/api/auth/request-otp/ \
+     -H "Content-Type: application/json" \
+     -d '{"phone": "+201000000002"}'
+   ```
+
+3. The console prints it:
+
+   ```
+   [DEV SMS] to +201000000002: Souq: your login code is 481920. It expires in 5 minutes. Do not share it.
+   ```
+
+4. Swap it for tokens:
+
+   ```bash
+   curl -X POST http://127.0.0.1:8000/api/auth/verify-otp/ \
+     -H "Content-Type: application/json" \
+     -d '{"phone": "+201000000002", "code": "481920"}'
+   ```
+
+5. Use the `access` value:
+
+   ```bash
+   curl http://127.0.0.1:8000/api/auth/me/ -H "Authorization: Bearer <access>"
+   ```
+
+In a browser, the browsable API also accepts a session login at
+`/api-auth/login/`, which needs a staff user.
 
 ### Tests
 
@@ -137,140 +280,144 @@ Then open:
 python manage.py test
 ```
 
-34 tests, all passing, covering the cart total, the 3-store limit, the full
-state machine, the split into each wallet, partial refunds, timeouts, and the
-API endpoints.
+71 tests: the cart total and the 3-store limit, the full state machine, the
+split into each wallet, partial refunds, store timeouts, the API endpoints, and
+the auth layer (happy path, wrong code, expired code, attempt limit, resend
+cooldown, hourly cap, replay, hashing, token refresh, and every role boundary).
 
-### Expire stores that never answered
+### Housekeeping commands
 
 ```bash
-python manage.py expire_suborders
+python manage.py expire_suborders    # refund slices whose store never answered
+python manage.py purge_otps --days 1 # delete old login codes
 ```
 
-Rejects and refunds any sub-order past its accept deadline
-(`STORE_ACCEPT_TIMEOUT_MINUTES`, default 15). Point cron or Task Scheduler at it.
+Point cron or Task Scheduler at both.
 
 ---
 
 ## API
 
-All endpoints are open in this pass (no auth yet). JSON in, JSON out. The
-browsable API works in a browser too.
+`Authorization: Bearer <access>` on everything except the public reads.
+Money is returned as a string (`"235.00"`), never as a float.
 
-| Method | Path | What it does |
-|---|---|---|
-| GET | `/api/` | endpoint index |
-| GET | `/api/cities/` | active cities |
-| GET | `/api/stores/?city=<id or slug>` | stores in a city |
-| POST | `/api/stores/` | create a store (owner must have role `seller`) |
-| GET | `/api/stores/<id>/` | one store |
-| GET | `/api/products/?city=<id or slug>` | products sold in a city, optional `&store=<id>&q=<text>` |
-| POST | `/api/products/new/` | create a product |
-| POST | `/api/orders/` | create an order from a cart |
-| GET | `/api/orders/?buyer=<id>&status=<state>` | list orders |
-| GET | `/api/orders/<id>/` | one order, with sub-orders, items, payments, split |
-| POST | `/api/orders/<id>/pay/` | mark paid, money lands in the platform account |
-| GET | `/api/orders/<id>/split/` | who gets what |
-| POST | `/api/orders/<id>/assign-driver/` | give the order to a rider |
-| POST | `/api/orders/<id>/rate/` | rate, then close the order |
-| GET | `/api/sub-orders/<id>/` | one store's slice |
-| POST | `/api/sub-orders/<id>/advance/` | move one step forward (`{"status": "accepted"}` optional) |
-| POST | `/api/sub-orders/<id>/reject/` | store rejects, that slice is refunded |
-| POST | `/api/deliveries/<id>/deliver/` | rider drops off, store and rider get paid |
+| Method | Path | Who | What it does |
+|---|---|---|---|
+| GET | `/api/` | public | endpoint index |
+| POST | `/api/auth/request-otp/` | public | send a login code to a phone |
+| POST | `/api/auth/verify-otp/` | public | swap the code for access + refresh |
+| POST | `/api/auth/refresh/` | public | new access token from a refresh token |
+| GET | `/api/auth/me/` | any logged-in user | own profile with role |
+| GET | `/api/cities/` | public | active cities |
+| GET | `/api/stores/?city=<id or slug>` | public | active stores in a city |
+| POST | `/api/stores/` | seller | create a store (owner is the caller) |
+| GET | `/api/stores/<id>/` | logged in | one store |
+| GET | `/api/products/?city=&store=&q=` | public | products sold in a city |
+| POST | `/api/products/new/` | seller | add a product to their store |
+| POST | `/api/orders/` | buyer | create an order from a cart |
+| GET | `/api/orders/?status=` | logged in | the orders you are allowed to see |
+| GET | `/api/orders/<id>/` | participant | one order with sub-orders, items, split |
+| POST | `/api/orders/<id>/pay/` | buyer | mark paid, money lands in the platform account |
+| GET | `/api/orders/<id>/split/` | participant | who gets what |
+| POST | `/api/orders/<id>/assign-driver/` | admin | give the order to a rider |
+| POST | `/api/orders/<id>/rate/` | participant | rate, then close the order |
+| GET | `/api/sub-orders/<id>/` | participant | one store's slice |
+| POST | `/api/sub-orders/<id>/advance/` | store owner | `{"status": "accepted"}` then `ready` |
+| POST | `/api/sub-orders/<id>/reject/` | store owner | reject; that slice is refunded |
+| POST | `/api/deliveries/<id>/deliver/` | assigned driver | drop off; store and rider get paid |
 
 ### A full walk through, with curl
 
 ```bash
-# 1. create a store (owner id 3 is a seller from seed_demo)
-curl -X POST http://127.0.0.1:8000/api/stores/ \
+API=http://127.0.0.1:8000/api
+
+# 1. log in as the seller (the code is in the runserver console)
+curl -X POST $API/auth/request-otp/ -H "Content-Type: application/json" \
+  -d '{"phone": "+201000000002"}'
+TOKEN=$(curl -s -X POST $API/auth/verify-otp/ -H "Content-Type: application/json" \
+  -d '{"phone": "+201000000002", "code": "481920"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['access'])")
+
+# 2. create a store
+curl -X POST $API/stores/ -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"city": 1, "name": "خضار الأمانة"}'
+
+# 3. add a product to it
+curl -X POST $API/products/new/ -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"owner": 3, "city": 1, "name": "خضار الأمانة"}'
+  -d '{"store": 1, "name": "طماطم", "price": "25.00", "unit": "kilo"}'
 
-# 2. browse the city's market
-curl "http://127.0.0.1:8000/api/products/?city=shebin-el-kom"
-
-# 3. put a cart together (2 tomatoes + 4 rice, two stores)
-curl -X POST http://127.0.0.1:8000/api/orders/ \
+# 4. log in as the buyer and put a cart together
+BUYER=$(curl -s -X POST $API/auth/verify-otp/ -H "Content-Type: application/json" \
+  -d '{"phone": "+201000000100", "code": "<buyer code>"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['access'])")
+curl -X POST $API/orders/ -H "Authorization: Bearer $BUYER" \
   -H "Content-Type: application/json" \
-  -d '{"buyer": 1, "city": 1,
-       "items": [{"product": 1, "quantity": 2}, {"product": 4, "quantity": 4}]}'
-# -> total = goods + 5 + 30, one sub_order per store
+  -d '{"city": 1, "items": [{"product": 1, "quantity": 2}, {"product": 4, "quantity": 4}]}'
 
-# 4. pay
-curl -X POST http://127.0.0.1:8000/api/orders/1/pay/ \
+# 5. the buyer pays, the store accepts and marks ready, the platform assigns a rider
+curl -X POST $API/orders/1/pay/ -H "Authorization: Bearer $BUYER" \
   -H "Content-Type: application/json" -d '{"method": "card"}'
-
-# 5. each store accepts, then marks ready
-curl -X POST http://127.0.0.1:8000/api/sub-orders/1/advance/ \
+curl -X POST $API/sub-orders/1/advance/ -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"status": "accepted"}'
-curl -X POST http://127.0.0.1:8000/api/sub-orders/1/advance/ \
+curl -X POST $API/sub-orders/1/advance/ -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{}'
 
-# 6. assign the rider, then the rider drops off
-curl -X POST http://127.0.0.1:8000/api/orders/1/assign-driver/ \
-  -H "Content-Type: application/json" -d '{"driver": 2}'
-curl -X POST http://127.0.0.1:8000/api/deliveries/1/deliver/ \
-  -H "Content-Type: application/json" -d '{}'
-
-# 7. see the split
-curl http://127.0.0.1:8000/api/orders/1/split/
+# 6. see the split
+curl $API/orders/1/split/ -H "Authorization: Bearer $BUYER"
 ```
 
-On Windows PowerShell, `curl` is an alias for `Invoke-WebRequest`. Either call
-`curl.exe` explicitly or use:
+On Windows PowerShell, `curl` is an alias for `Invoke-WebRequest`. Use
+`curl.exe`, or:
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/orders/ `
-  -ContentType "application/json" `
-  -Body '{"buyer": 1, "city": 1, "items": [{"product": 1, "quantity": 2}]}'
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/auth/request-otp/ `
+  -ContentType "application/json" -Body '{"phone": "+201000000100"}'
 ```
 
 ---
 
 ## Moving to PostGIS later
 
-Location is stored as plain `latitude` / `longitude` decimals plus a `City`
-foreign key on `Store`, `Address` and `City` itself. Nothing depends on a GIS
-backend, so the switch is contained:
+Location is plain `latitude` / `longitude` decimals plus a `City` foreign key on
+`Store`, `Address` and `City`. Nothing depends on a GIS backend:
 
-1. `pip install "django.contrib.gis"` deps - i.e. install Postgres with PostGIS
-   and `psycopg[binary]`.
-2. Point `DATABASES` at Postgres, add `"django.contrib.gis"` to `INSTALLED_APPS`.
-3. Add a `location = models.PointField(...)` to `Store` and `Address`, fill it
-   from the existing lat/long in a data migration, then start querying with
-   `distance` lookups. The old decimal columns can stay for display.
+1. Install Postgres with PostGIS and `psycopg[binary]`.
+2. Point `DATABASES` at it and add `"django.contrib.gis"` to `INSTALLED_APPS`.
+3. Add `location = models.PointField(...)` to `Store` and `Address`, fill it from
+   the existing lat/long in a data migration, then query with `distance` lookups.
 
-No model rewrite needed, only additive migrations.
+Additive migrations only, no model rewrite.
 
 ---
 
-## Deliberately left out of this pass
+## Deliberately left out
 
-- **Auth.** No OTP login, no tokens, no permissions. Every endpoint is open so
-  you can click through it. `User` is already phone-based, so phone OTP plus
-  `rest_framework_simplejwt` is the next piece.
-- **Real payments.** `mark_order_paid` just records a `Payment` row. No gateway,
-  no webhook, no card handling.
-- **Money movement.** The ledger is correct, but payouts are not automated:
-  `settle_wallet` exists, nothing calls it on a schedule.
-- **Push notifications / SMS** to store, rider or buyer. The state changes are
-  there; nobody is told about them.
-- **The rider app side.** Assignment is manual (`assign-driver`). No "nearby
-  riders" search, no distance or ETA, no rider accepting an offer, no route with
-  multiple pickups.
+- **A real SMS gateway.** The console backend is the only sender. No provider
+  account was created (see the TODO in `market/sms.py`).
+- **Token revocation.** `logout` is client-side: drop the token. Turning on
+  `token_blacklist` plus `ROTATE_REFRESH_TOKENS` gives server-side logout, and it
+  needs one more app and one migration.
+- **A real payment gateway.** `mark_order_paid` records a `Payment` row. No
+  card handling, no webhook, no Paymob integration yet.
+- **Automated payouts.** The ledger is correct; `settle_wallet` exists but
+  nothing calls it on a schedule.
+- **SMS / push notifications** to store, rider or buyer when an order moves.
+- **The rider app side.** Assignment is manual; no nearby-rider search, no ETA,
+  no multi-pickup routing.
 - **Search, categories, product images, stock counts, opening hours, promos.**
-- **Ratings affecting anything.** `Rating` is stored; no average is computed, no
-  store is suspended for a low score.
-- **Subscription billing.** `Subscription` exists with plans and dates; nothing
+- **Ratings affecting anything.** Stored, never averaged, nobody suspended.
+- **Subscription billing.** The model exists with plans and dates; nothing
   charges or expires it.
-- **Arabic UI.** The models use Arabic names in the demo data, but there is no
-  front end at all yet. This is API + admin only.
+- **A front end.** This is API + admin. The Flutter app is a separate job.
 - **Deployment.** No Docker, no gunicorn config, no settings split, `DEBUG=True`,
-  a throwaway `SECRET_KEY`, and `ALLOWED_HOSTS = ["*"]`. All of that has to
-  change before this is exposed to the internet.
+  a throwaway `SECRET_KEY`, `ALLOWED_HOSTS = ["*"]`. All of that must change
+  before this is exposed to the internet. `HTTPS` and `SECURE_*` settings are
+  not configured yet either.
 
 ## Where to look first
 
-- `market/services.py` - the rules. `create_order`, `mark_order_paid`,
+- `market/services.py` - the business rules: `create_order`, `mark_order_paid`,
   `set_sub_order_status`, `reject_sub_order`, `order_split`, `release_*`.
+- `market/otp.py` - the login rules and every limit.
+- `market/permissions.py` - the scoping that keeps roles apart.
 - `market/tests/test_ledger.py` - the money, worked out step by step.
+- `market/tests/test_auth.py` - every way a login should be refused.

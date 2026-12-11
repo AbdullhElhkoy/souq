@@ -4,6 +4,7 @@ Local development only: SQLite, DEBUG on, a throwaway SECRET_KEY.
 Read the README before running this anywhere real.
 """
 
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -21,6 +22,7 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "rest_framework",
+    "rest_framework_simplejwt",
     "market",
 ]
 
@@ -86,11 +88,54 @@ STORE_ACCEPT_TIMEOUT_MINUTES = 15      # store must accept its sub-order within 
 PLATFORM_PHONE = "+201000000000"
 PLATFORM_DISPLAY_NAME = "سوق"
 
+# --- Auth ---
+# JWT (SimpleJWT) is the default: the client is a Flutter app, so a short-lived
+# access token plus a long-lived refresh token fits, and validating a request
+# costs no database hit. SessionAuthentication stays on so the browsable API and
+# the admin keep working in a browser.
 REST_FRAMEWORK = {
-    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "rest_framework.authentication.SessionAuthentication",
+    ],
+    # Closed by default: every view must opt in to being public.
+    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "DEFAULT_RENDERER_CLASSES": [
         "rest_framework.renderers.JSONRenderer",
         "rest_framework.renderers.BrowsableAPIRenderer",
     ],
     "DEFAULT_PAGINATION_CLASS": None,
+}
+
+SIMPLE_JWT = {
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=60),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=30),
+    "ROTATE_REFRESH_TOKENS": False,
+    "BLACKLIST_AFTER_ROTATION": False,
+    "UPDATE_LAST_LOGIN": True,
+    "AUTH_HEADER_TYPES": ("Bearer",),
+    "USER_ID_FIELD": "id",
+    "USER_ID_CLAIM": "user_id",
+}
+
+# --- Phone login ---
+# Development sends no SMS at all: the console backend prints the code to the
+# runserver output. Point this at a real backend (market/sms.py) before launch.
+SMS_BACKEND = "market.sms.ConsoleSMSBackend"
+SMS_BRAND_NAME = "Souq"
+
+OTP_CODE_LENGTH = 6
+OTP_TTL_SECONDS = 300            # a code lives 5 minutes
+OTP_MAX_ATTEMPTS = 5             # wrong guesses before the code is burned
+OTP_RESEND_COOLDOWN_SECONDS = 60  # one code per minute per phone
+OTP_MAX_PER_WINDOW = 5           # ... and at most 5 per window per phone
+OTP_WINDOW_MINUTES = 60
+OTP_AUTO_CREATE_USERS = True     # first successful login creates a buyer account
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"simple": {"format": "[{asctime}] {levelname} {name}: {message}", "style": "{"}},
+    "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "simple"}},
+    "loggers": {"market": {"handlers": ["console"], "level": "INFO", "propagate": False}},
 }

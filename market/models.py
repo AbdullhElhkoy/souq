@@ -594,3 +594,46 @@ class Subscription(TimeStampedModel):
     def is_current(self):
         now = timezone.now()
         return self.is_active and self.starts_at <= now <= self.ends_at
+
+
+# ---------------------------------------------------------------------------
+# Phone login
+# ---------------------------------------------------------------------------
+
+
+class PhoneOTP(TimeStampedModel):
+    """A one-time login code for a phone number.
+
+    The code itself is never stored: only a hash of it. Rows are kept after use
+    so the rate limits can count them, and a purge command clears old ones.
+    """
+
+    class Purpose(models.TextChoices):
+        LOGIN = "login", "Login"
+        VERIFY_PHONE = "verify_phone", "Verify phone"
+
+    phone = models.CharField(max_length=20, db_index=True)
+    purpose = models.CharField(max_length=20, choices=Purpose.choices, default=Purpose.LOGIN)
+    code_hash = models.CharField(max_length=128)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    requested_ip = models.GenericIPAddressField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["phone", "-created_at"])]
+        verbose_name = "phone OTP"
+        verbose_name_plural = "phone OTPs"
+
+    def __str__(self):
+        state = "used" if self.consumed_at else ("expired" if self.is_expired else "live")
+        return f"OTP {self.phone} ({state})"
+
+    @property
+    def is_expired(self) -> bool:
+        return timezone.now() >= self.expires_at
+
+    @property
+    def is_usable(self) -> bool:
+        return self.consumed_at is None and not self.is_expired
