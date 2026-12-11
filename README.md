@@ -2,8 +2,8 @@
 
 A Django + DRF backend for the marketplace you described: buyers order from up
 to 3 local stores in one cart, one delivery rider fulfils the order, and the
-money is split between store, rider and the platform. It ships with a Flutter
-buyer app in `app/`.
+money is split between store, rider and the platform. It ships with one Flutter
+app in `app/` that runs all three sides: buyer, seller and rider.
 
 Login is a phone number and a one-time code. There is no password anywhere.
 
@@ -27,10 +27,10 @@ market/permissions.py      who may do what, and the querysets each role can see
 market/auth_views.py       request-otp, verify-otp, me
 market/views.py            the rest of the API
 market/admin.py            every model registered in /admin/
-market/tests/              71 tests
+market/tests/              111 tests
 market/management/commands/ seed_demo, expire_suborders, purge_otps
 
-app/                       Flutter buyer app (see "The buyer app" below)
+app/                       Flutter app: buyer, seller, rider (see below)
 ```
 
 ### Roles
@@ -48,7 +48,8 @@ new -> paid -> accepted -> ready -> with_driver -> delivered -> closed_after_rat
 ```
 
 - `accepted`, `ready` are the store's steps, and only that store can take them.
-- `with_driver` happens when the platform assigns a rider.
+- `with_driver` when the rider confirms pickup at the store (the platform
+  assigns the rider first).
 - `delivered` when the rider confirms drop-off. Store money and rider money are
   released at this point.
 - `closed_after_rating` once the order has been rated.
@@ -89,6 +90,32 @@ For a 235 EGP order (200 goods + 5 + 30):
 Ledger rows carry a `reference` like `suborder:12:store_earning`, so a repeated
 call can never pay a store or a rider twice. `Settlement` is the payout record;
 `services.settle_wallet(user)` clears a wallet into a paid settlement.
+
+### The money is locked, not just checked
+
+Two requests arriving together used to be able to pay twice or lose a ledger
+row. The money paths are now serialised and guarded:
+
+- `mark_order_paid` opens a transaction, re-reads the order with
+  `select_for_update()`, and checks the state again inside the lock, so two
+  simultaneous "pay" calls cannot both pass the `new` check.
+- `Wallet._post` locks the wallet row and moves the balance with
+  `F("balance") + amount`, so two credits never overwrite each other, and a
+  debit that would take the wallet below zero is refused with a `ValidationError`.
+- `Transaction.reference` is unique in the database. The `_already_posted` check
+  is only a fast path; the constraint is what actually stops a double post, even
+  if the check races.
+
+`market/tests/test_money_safety.py` covers all of it, including a stale order
+object and a stale wallet instance. Both of those tests fail on the code as it
+was before this pass.
+
+### Paying: card by default, cash only if you switch it on
+
+`DEFAULT_PAYMENT_METHOD` is `"card"`, and `ALLOW_CASH_ON_DELIVERY` is `False`.
+`GET /api/payment-methods/` is the public list the checkout screen reads, and
+`POST /api/orders/<id>/pay/` accepts `{"method": ...}` but refuses anything that
+is not in that list. Turning `ALLOW_CASH_ON_DELIVERY` on adds `cash` to both.
 
 ---
 
@@ -198,7 +225,7 @@ Python 3.10+ (tested on 3.10 with Django 5.2, DRF 3.18, SimpleJWT 5.5).
 ### Windows (PowerShell)
 
 ```powershell
-cd souq_marketplace
+# from the root of this repository
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
@@ -217,7 +244,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ### Linux / macOS
 
 ```bash
-cd souq_marketplace
+# from the root of this repository
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -338,6 +365,10 @@ Money is returned as a string (`"235.00"`), never as a float.
 | POST | `/api/sub-orders/<id>/advance/` | store owner | `{"status": "accepted"}` then `ready` |
 | POST | `/api/sub-orders/<id>/reject/` | store owner | reject; that slice is refunded |
 | POST | `/api/deliveries/<id>/deliver/` | assigned rider | drop off; store and rider get paid |
+| GET | `/api/deliveries/<id>/` | assigned rider | one delivery: both addresses, item count, fee |
+| POST | `/api/deliveries/<id>/pickup/` | assigned rider | picked the order up; slices go `with_driver` |
+| GET | `/api/payment-methods/` | public | the methods this server accepts right now |
+| GET | `/api/rider/dashboard/` | rider | wallet, today's deliveries and earnings, live trips, short history |
 | GET | `/api/seller/dashboard/` | seller | their store, today's orders, revenue, wallet |
 
 ### A full walk through, with curl
@@ -389,10 +420,10 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/auth/request-otp/ 
 
 ---
 
-## The buyer app (Flutter)
+## The app (Flutter)
 
-`app/` is the mobile app: phone login, city, stores, products, cart, checkout and
-order tracking. It is a buyer-only first pass.
+`app/` is the mobile app, one app for all three roles: phone login, then the
+side that matches your role.
 
 The app is role-aware. After login it asks `/auth/me/` and opens the right side:
 
@@ -403,7 +434,8 @@ seller  ->  store dashboard  ->  orders (accept / reject, countdown)
 buyer   ->  city picker  ->  store list  ->  store shelf  ->  cart
         ->  checkout  ->  order screen (refreshes every 5 s)
 
-driver  ->  placeholder: the rider screens are the next piece
+driver  ->  rider home  ->  delivery screen (pickup, then drop-off)
+                        ->  history with what you earned
 ```
 
 The buyer flow:
@@ -423,6 +455,18 @@ The seller flow:
   countdown to its accept deadline, because the server refunds it after 15
   minutes whether or not the store looked.
 - **Products**: list, add, edit the price, switch availability on and off.
+
+The rider flow:
+
+- **Rider home**: the wallet balance, today's deliveries and what they earned
+  today, the live trips (accepted, ready, on the way) and a short history.
+- **Delivery screen**: the stores to collect from with their addresses and
+  phones, the buyer's address, the item count, the note, and the 30 EGP fee.
+  "استلمت من المحل" marks the pickup and moves the slices to `with_driver`;
+  "اتسلّم للعميل" confirms the drop-off, releases the store's and the rider's
+  money, and closes the trip on the screen.
+- A rider only ever sees their own deliveries: another rider's trip comes back
+  404, not 403.
 
 The order screen shows each store's slice with its state and refreshes every five
 seconds, so the buyer watches a store accept and the rider pick up without
@@ -491,11 +535,12 @@ the Django console.
 Verified in the sandbox with Flutter 3.50.3 and Dart 3.14.3:
 
 - `flutter analyze` -> **No issues found!**
-- `flutter test` -> **19 tests, all passed**: cart maths, the 3-store limit,
+- `flutter test` -> **22 tests, all passed**: cart maths, the 3-store limit,
   phone normalisation, role routing (seller -> dashboard, buyer -> cities,
-  driver -> placeholder), accept and reject through the real endpoints, and the
-  two earlier widget tests (no token -> login screen; stored token -> `/me` then
-  the city list).
+  driver -> rider home), accept and reject through the real endpoints, the rider
+  delivery screen (fee, store, buyer, note; pickup; drop-off), and the two
+  earlier widget tests (no token -> login screen; stored token -> `/me` then the
+  city list).
 - `flutter build bundle` -> built, `build/flutter_assets` produced.
 
 Not verified: the Android APK, and the app on a real device or emulator. I
@@ -530,14 +575,12 @@ Additive migrations only, no model rewrite.
 - **Automated payouts.** The ledger is correct; `settle_wallet` exists but
   nothing calls it on a schedule.
 - **SMS / push notifications** to store, rider or buyer when an order moves.
-- **The rider app side.** Assignment is manual; no nearby-rider search, no ETA,
-  no multi-pickup routing.
+- **Rider assignment.** It is manual, from the admin or the API: no
+  nearby-rider search, no ETA, no multi-pickup routing.
 - **Search, categories, product images, stock counts, opening hours, promos.**
 - **Ratings affecting anything.** Stored, never averaged, nobody suspended.
 - **Subscription billing.** The model exists with plans and dates; nothing
   charges or expires it.
-- **The rider app.** The app shows a rider a placeholder; delivery confirmation
-  and rider earnings are only reachable through the API today.
 - **Store setup from the app.** A seller gets a store from the admin or the API;
   the app can edit it but not create it.
 - **Deployment.** No Docker, no gunicorn config, no settings split, `DEBUG=True`,
@@ -552,4 +595,5 @@ Additive migrations only, no model rewrite.
 - `market/otp.py` - the login rules and every limit.
 - `market/permissions.py` - the scoping that keeps roles apart.
 - `market/tests/test_ledger.py` - the money, worked out step by step.
+- `market/tests/test_money_safety.py` - the double-pay and lost-update cases.
 - `market/tests/test_auth.py` - every way a login should be refused.

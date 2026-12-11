@@ -132,6 +132,12 @@ OTP_MAX_PER_WINDOW = 5           # ... and at most 5 per window per phone
 OTP_WINDOW_MINUTES = 60
 OTP_AUTO_CREATE_USERS = True     # first successful login creates a buyer account
 
+# --- Payments ---
+# Online payment is the only path by default. Cash on delivery stays in the
+# code for a pilot, but has to be switched on deliberately.
+DEFAULT_PAYMENT_METHOD = "card"
+ALLOW_CASH_ON_DELIVERY = False
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,

@@ -15,8 +15,10 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
+from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models
+from django.db import models, transaction as db_transaction
+from django.db.models import F
 from django.utils import timezone
 
 MONEY_MAX_DIGITS = 12
@@ -432,25 +434,48 @@ class Wallet(TimeStampedModel):
     def __str__(self):
         return f"Wallet {self.user_id}: {self.balance} {self.currency}"
 
-    def _post(self, amount, direction, kind, order=None, note="", reference=""):
+    def _post(self, amount, direction, kind, order=None, note="", reference=None):
+        """Move money, safely.
+
+        The wallet row is locked for the duration and the balance is moved with
+        an F() expression, so two concurrent posts cannot read the same balance
+        and lose one of the updates. A debit that would go below zero is refused
+        here, under the same lock.
+        """
         amount = money(amount)
         if amount <= ZERO:
             raise ValueError("Ledger amounts must be positive")
-        if direction == Transaction.Direction.CREDIT:
-            self.balance = money(self.balance + amount)
-        else:
-            self.balance = money(self.balance - amount)
-        self.save(update_fields=["balance", "updated_at"])
-        return Transaction.objects.create(
-            wallet=self,
-            order=order,
-            kind=kind,
-            direction=direction,
-            amount=amount,
-            balance_after=self.balance,
-            note=note,
-            reference=reference,
-        )
+        if reference == "":
+            reference = None
+
+        with db_transaction.atomic():
+            wallet = Wallet.objects.select_for_update().get(pk=self.pk)
+
+            if direction == Transaction.Direction.CREDIT:
+                Wallet.objects.filter(pk=wallet.pk).update(balance=F("balance") + amount)
+            else:
+                if wallet.balance < amount:
+                    raise ValidationError(
+                        {
+                            "wallet": f"Wallet {wallet.user_id} holds {wallet.balance}, "
+                            f"it cannot be debited {amount}."
+                        }
+                    )
+                Wallet.objects.filter(pk=wallet.pk).update(balance=F("balance") - amount)
+
+            wallet.refresh_from_db(fields=["balance"])
+            self.balance = wallet.balance
+
+            return Transaction.objects.create(
+                wallet=self,
+                order=order,
+                kind=kind,
+                direction=direction,
+                amount=amount,
+                balance_after=wallet.balance,
+                note=note,
+                reference=reference,
+            )
 
     def credit(self, amount, kind, **kwargs):
         return self._post(amount, Transaction.Direction.CREDIT, kind, **kwargs)
@@ -487,8 +512,9 @@ class Transaction(models.Model):
         max_digits=MONEY_MAX_DIGITS, decimal_places=MONEY_DECIMAL_PLACES, default=ZERO
     )
     note = models.CharField(max_length=255, blank=True)
-    # idempotency key, e.g. "suborder:12:store_earning"
-    reference = models.CharField(max_length=120, blank=True, db_index=True)
+    # idempotency key, e.g. "suborder:12:store_earning". Unique, so a duplicate
+    # can never be written even if two requests race past the fast-path check.
+    reference = models.CharField(max_length=120, blank=True, null=True, unique=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

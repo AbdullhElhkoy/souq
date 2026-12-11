@@ -4,7 +4,7 @@ import 'package:provider/provider.dart';
 import 'src/api/api_client.dart';
 import 'src/api/api_config.dart';
 import 'src/screens/city_screen.dart';
-import 'src/screens/driver_home_screen.dart';
+import 'src/screens/rider_home_screen.dart';
 import 'src/screens/login_screen.dart';
 import 'src/screens/seller_home_screen.dart';
 import 'src/state/cart.dart';
@@ -76,7 +76,7 @@ class _Root extends StatelessWidget {
       case 'seller':
         return const SellerHomeScreen();
       case 'driver':
-        return const DriverHomeScreen();
+        return const RiderHomeScreen();
       default:
         return const CityScreen();
     }

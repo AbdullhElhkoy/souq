@@ -12,11 +12,14 @@ urlpatterns = [
     path("auth/me/", auth_views.MeView.as_view(), name="auth-me"),
     # catalogue
     path("cities/", views.CityListView.as_view(), name="city-list"),
+    path("payment-methods/", views.PaymentMethodsView.as_view(), name="payment-methods"),
     path("stores/", views.StoreListCreateView.as_view(), name="store-list"),
     path("stores/<int:pk>/", views.StoreDetailView.as_view(), name="store-detail"),
     path("products/", views.ProductListView.as_view(), name="product-list"),
     path("products/new/", views.ProductCreateView.as_view(), name="product-create"),
     path("products/<int:pk>/", views.ProductDetailView.as_view(), name="product-detail"),
+    # rider
+    path("rider/dashboard/", views.RiderDashboardView.as_view(), name="rider-dashboard"),
     # seller
     path("seller/dashboard/", views.SellerDashboardView.as_view(), name="seller-dashboard"),
     # orders
@@ -39,6 +42,12 @@ urlpatterns = [
     ),
     path(
         "sub-orders/<int:pk>/reject/", views.SubOrderRejectView.as_view(), name="sub-order-reject"
+    ),
+    path("deliveries/<int:pk>/", views.DeliveryDetailView.as_view(), name="delivery-detail"),
+    path(
+        "deliveries/<int:pk>/pickup/",
+        views.DeliveryPickupView.as_view(),
+        name="delivery-pickup",
     ),
     path(
         "deliveries/<int:pk>/deliver/",

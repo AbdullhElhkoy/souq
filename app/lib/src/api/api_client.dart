@@ -266,11 +266,19 @@ class ApiClient {
     return Order.fromJson(data);
   }
 
-  Future<Order> payOrder(int orderId, {String method = 'cash'}) async {
+  Future<PaymentMethods> paymentMethods() async {
+    final data =
+        await _send('GET', 'payment-methods/', auth: false) as Map<String, dynamic>;
+    return PaymentMethods.fromJson(data);
+  }
+
+  /// No method means "whatever the order was created with", which the server
+  /// only accepts if it is an allowed one.
+  Future<Order> payOrder(int orderId, {String? method}) async {
     final data = await _send(
       'POST',
       'orders/$orderId/pay/',
-      body: {'method': method},
+      body: {'method': ?method},
     ) as Map<String, dynamic>;
     return Order.fromJson(data);
   }
@@ -360,6 +368,37 @@ class ApiClient {
       },
     ) as Map<String, dynamic>;
     return Product.fromJson(data);
+  }
+
+  // -- rider --------------------------------------------------------------
+
+  Future<RiderDashboard> riderDashboard() async {
+    final data = await _send('GET', 'rider/dashboard/') as Map<String, dynamic>;
+    return RiderDashboard.fromJson(data);
+  }
+
+  Future<RiderDelivery> delivery(int deliveryId) async {
+    final data =
+        await _send('GET', 'deliveries/$deliveryId/') as Map<String, dynamic>;
+    return RiderDelivery.fromJson(data);
+  }
+
+  /// "I have it from the store."
+  Future<RiderDelivery> pickupDelivery(int deliveryId) async {
+    final data = await _send(
+      'POST',
+      'deliveries/$deliveryId/pickup/',
+    ) as Map<String, dynamic>;
+    return RiderDelivery.fromJson(data['delivery'] as Map<String, dynamic>);
+  }
+
+  /// Handed to the buyer: the store and the rider get paid.
+  Future<RiderDelivery> deliverDelivery(int deliveryId) async {
+    final data = await _send(
+      'POST',
+      'deliveries/$deliveryId/deliver/',
+    ) as Map<String, dynamic>;
+    return RiderDelivery.fromJson(data['delivery'] as Map<String, dynamic>);
   }
 
   Future<Store> updateStore(int storeId, {bool? isOpen, String? name}) async {

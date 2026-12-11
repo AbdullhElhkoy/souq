@@ -23,6 +23,7 @@ from .models import ZERO, City, Delivery, Order, Product, Rating, Store, SubOrde
 from .permissions import (
     IsAdmin,
     IsBuyerOrAdmin,
+    IsDriverOrAdmin,
     IsSellerOrAdmin,
     can_pay_order,
     can_view_order,
@@ -44,6 +45,7 @@ from .serializers import (
     ProductSerializer,
     RatingSerializer,
     RejectSerializer,
+    RiderDeliverySerializer,
     StoreSerializer,
     SubOrderAdvanceSerializer,
     SubOrderSerializer,
@@ -82,6 +84,25 @@ class ApiRootView(APIView):
                 "orders": reverse("order-list", request=request),
                 "sub_orders": reverse("sub-order-detail", args=[1], request=request),
                 "docs": "See README.md for the auth flow and endpoint list.",
+            }
+        )
+
+
+class PaymentMethodsView(APIView):
+    """Public: what the app may offer at checkout.
+
+    Online only unless cash is switched on for a pilot, so the app never shows
+    a method the server would refuse.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        return Response(
+            {
+                "methods": services.allowed_payment_methods(),
+                "default": services.default_payment_method(),
             }
         )
 
@@ -511,3 +532,79 @@ class ProductDetailView(APIView):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data)
+
+
+# ---------------------------------------------------------------------------
+# Rider side
+# ---------------------------------------------------------------------------
+
+
+class RiderDashboardView(APIView):
+    """GET /api/rider/dashboard/ - live trips, today's earnings, wallet, history.
+
+    Everything is filtered to the caller's own deliveries: a rider never sees
+    another rider's trip, here or anywhere else.
+    """
+
+    permission_classes = [IsDriverOrAdmin]
+
+    def get(self, request):
+        today = timezone.localdate()
+        mine = (
+            Delivery.objects.filter(driver=request.user)
+            .select_related("order", "order__address", "driver")
+            .prefetch_related("order__sub_orders__store", "order__sub_orders__items")
+        )
+        live = mine.filter(
+            status__in=[Delivery.Status.ASSIGNED, Delivery.Status.PICKED_UP]
+        ).order_by("assigned_at")
+        done = mine.filter(status=Delivery.Status.DELIVERED)
+        done_today = done.filter(delivered_at__date=today)
+        earnings = done_today.aggregate(total=Sum("fee"))["total"] or ZERO
+        wallet = services.wallet_for(request.user)
+
+        return Response(
+            {
+                "wallet_balance": money_str(wallet.balance),
+                "today": {
+                    "deliveries": done_today.count(),
+                    "earnings": money_str(earnings),
+                    "live": live.count(),
+                },
+                "live": RiderDeliverySerializer(live, many=True).data,
+                "history": RiderDeliverySerializer(
+                    done.order_by("-delivered_at")[:20], many=True
+                ).data,
+            }
+        )
+
+
+class DeliveryDetailView(APIView):
+    """GET one delivery. Only the rider it belongs to (or the platform)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        delivery = get_object_or_404(visible_deliveries(request.user), pk=pk)
+        return Response(RiderDeliverySerializer(delivery).data)
+
+
+class DeliveryPickupView(APIView):
+    """POST /api/deliveries/<id>/pickup/ - the rider has it from the store."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        delivery = get_object_or_404(visible_deliveries(request.user), pk=pk)
+        if not is_admin(request.user) and delivery.driver_id != request.user.id:
+            raise PermissionDenied("That delivery is not assigned to you.")
+        run(services.mark_delivery_picked_up, delivery)
+        delivery.refresh_from_db()
+        return Response(
+            {
+                "delivery": RiderDeliverySerializer(delivery).data,
+                "order": OrderSerializer(
+                    delivery.order, context={"request": request}
+                ).data,
+            }
+        )

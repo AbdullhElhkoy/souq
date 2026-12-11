@@ -47,6 +47,31 @@ def max_stores() -> int:
     return int(getattr(settings, "MAX_STORES_PER_ORDER", 3))
 
 
+def allowed_payment_methods():
+    """Online methods only, unless cash is switched on for a pilot."""
+    methods = [Payment.Method.CARD, Payment.Method.WALLET, Payment.Method.INSTAPAY]
+    if getattr(settings, "ALLOW_CASH_ON_DELIVERY", False):
+        methods.append(Payment.Method.CASH)
+    return methods
+
+
+def default_payment_method() -> str:
+    return getattr(settings, "DEFAULT_PAYMENT_METHOD", Payment.Method.CARD)
+
+
+def resolve_payment_method(method=None) -> str:
+    """Pick a method and refuse one the platform does not accept."""
+    method = method or default_payment_method()
+    allowed = allowed_payment_methods()
+    if method not in allowed:
+        raise ValidationError(
+            {
+                "method": f"'{method}' is not accepted. Use one of: {', '.join(allowed)}."
+            }
+        )
+    return method
+
+
 def accept_timeout() -> timedelta:
     return timedelta(minutes=int(getattr(settings, "STORE_ACCEPT_TIMEOUT_MINUTES", 15)))
 
@@ -135,7 +160,7 @@ def order_split(order: Order) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def create_order(buyer, city, lines, address=None, notes="", method=Payment.Method.CASH):
+def create_order(buyer, city, lines, address=None, notes="", method=None):
     """Build an order from cart lines, one SubOrder per store.
 
     ``lines`` is a list of ``{"product": <Product>, "quantity": <int>}``.
@@ -175,6 +200,8 @@ def create_order(buyer, city, lines, address=None, notes="", method=Payment.Meth
             {"items": f"A cart can hold items from at most {max_stores()} stores, "
                       f"this one has {len(grouped)}."}
         )
+
+    method = resolve_payment_method(method)
 
     flat = [
         {"unit_price": product.price, "quantity": quantity}
@@ -222,38 +249,60 @@ def create_order(buyer, city, lines, address=None, notes="", method=Payment.Meth
 
 
 def mark_order_paid(order: Order, method=None, provider_reference=""):
-    """Buyer paid: the whole total lands in the platform account."""
-    if order.status != Order.Status.NEW:
-        raise ValidationError({"order": f"Order is '{order.status}', it cannot be paid again."})
+    """Buyer paid: the whole total lands in the platform account.
 
+    The order row is locked and its state is checked again under the lock, so
+    two payment callbacks arriving together cannot both credit the platform.
+    The ledger's unique reference is the second line of defence.
+    """
+    if method:
+        method = resolve_payment_method(method)
     ref = f"order:{order.id}:payment"
+
     with db_transaction.atomic():
+        locked = Order.objects.select_for_update().get(pk=order.pk)
+        if locked.status != Order.Status.NEW:
+            raise ValidationError(
+                {"order": f"Order is '{locked.status}', it cannot be paid again."}
+            )
+
         payment = order.payments.filter(status=Payment.Status.PENDING).order_by("id").first()
         if payment is None:
-            payment = Payment.objects.create(order=order, amount=order.total)
-        if method:
-            payment.method = method
+            payment = Payment.objects.create(
+                order=order, amount=locked.total, method=resolve_payment_method(None)
+            )
+
+        # no method passed: honour what the order was created with, if allowed
+        if method is None:
+            method = (
+                payment.method
+                if payment.method in allowed_payment_methods()
+                else resolve_payment_method(None)
+            )
+        payment.method = method
         payment.status = Payment.Status.PAID
         payment.provider_reference = provider_reference
         payment.paid_at = timezone.now()
         payment.save()
 
         platform_wallet().credit(
-            order.total,
+            locked.total,
             Transaction.Kind.ORDER_PAYMENT,
-            order=order,
-            note=f"Buyer payment for order #{order.id}",
+            order=locked,
+            note=f"Buyer payment for order #{locked.id}",
             reference=ref,
         )
 
-        order.status = Order.Status.PAID
-        order.paid_at = timezone.now()
-        order.save(update_fields=["status", "paid_at", "updated_at"])
+        locked.status = Order.Status.PAID
+        locked.paid_at = timezone.now()
+        locked.save(update_fields=["status", "paid_at", "updated_at"])
 
         deadline = timezone.now() + accept_timeout()
-        order.sub_orders.filter(status=SubOrder.Status.NEW).update(
+        locked.sub_orders.filter(status=SubOrder.Status.NEW).update(
             status=SubOrder.Status.PAID, accept_deadline=deadline, updated_at=timezone.now()
         )
+
+    order.refresh_from_db()
     return payment
 
 
@@ -375,6 +424,29 @@ def assign_driver(order: Order, driver: User):
             set_sub_order_status(sub, SubOrder.Status.WITH_DRIVER)
         order.status = Order.Status.WITH_DRIVER
         order.save(update_fields=["status", "updated_at"])
+    return delivery
+
+
+def mark_delivery_picked_up(delivery: Delivery):
+    """Rider collected from the store(s).
+
+    The slices already moved to `with_driver` when the order was assigned; this
+    records the pickup itself, and moves any slice that was still waiting at the
+    store so the buyer sees the truth.
+    """
+    if delivery.driver_id is None:
+        raise ValidationError({"delivery": "Assign a driver before picking up."})
+    if delivery.status not in (Delivery.Status.PENDING, Delivery.Status.ASSIGNED):
+        raise ValidationError({"delivery": f"Delivery is '{delivery.status}'."})
+
+    with db_transaction.atomic():
+        delivery.status = Delivery.Status.PICKED_UP
+        delivery.picked_up_at = timezone.now()
+        delivery.save(update_fields=["status", "picked_up_at", "updated_at"])
+
+        for sub in delivery.order.sub_orders.all():
+            if sub.status == SubOrder.Status.READY:
+                set_sub_order_status(sub, SubOrder.Status.WITH_DRIVER)
     return delivery
 
 

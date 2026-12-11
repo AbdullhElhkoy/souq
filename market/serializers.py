@@ -256,6 +256,61 @@ class DeliverySerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class RiderDeliverySerializer(serializers.ModelSerializer):
+    """What a rider needs to run one trip: where to collect, where to drop,
+    how much is in it, and the fee they earn."""
+
+    order_id = serializers.IntegerField(source="order.id", read_only=True)
+    buyer_address = serializers.SerializerMethodField()
+    items_count = serializers.SerializerMethodField()
+    notes = serializers.CharField(source="order.notes", read_only=True)
+    stores = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Delivery
+        fields = [
+            "id",
+            "order_id",
+            "status",
+            "fee",
+            "assigned_at",
+            "picked_up_at",
+            "delivered_at",
+            "buyer_address",
+            "items_count",
+            "notes",
+            "stores",
+        ]
+        read_only_fields = fields
+
+    def get_buyer_address(self, obj):
+        if obj.order.address_text:
+            return obj.order.address_text
+        address = obj.order.address
+        if address is None:
+            return ""
+        return f"{address.line1} {address.details}".strip()
+
+    def get_items_count(self, obj):
+        return sum(
+            item.quantity
+            for sub in obj.order.sub_orders.all()
+            if sub.status not in SubOrder.VOID_STATUSES
+            for item in sub.items.all()
+        )
+
+    def get_stores(self, obj):
+        return [
+            {
+                "name": sub.store.name,
+                "address": sub.store.address_text,
+                "phone": sub.store.phone,
+            }
+            for sub in obj.order.sub_orders.all()
+            if sub.status not in SubOrder.VOID_STATUSES
+        ]
+
+
 class PaymentSerializer(serializers.ModelSerializer):
     class Meta:
         model = Payment
@@ -322,7 +377,7 @@ class OrderCreateSerializer(serializers.Serializer):
     items = OrderLineSerializer(many=True)
     notes = serializers.CharField(required=False, allow_blank=True, default="")
     payment_method = serializers.ChoiceField(
-        choices=Payment.Method.choices, required=False, default=Payment.Method.CASH
+        choices=Payment.Method.choices, required=False, allow_blank=True
     )
 
     def create(self, validated_data):
@@ -332,7 +387,7 @@ class OrderCreateSerializer(serializers.Serializer):
             lines=validated_data["items"],
             address=validated_data.get("address"),
             notes=validated_data.get("notes", ""),
-            method=validated_data.get("payment_method", Payment.Method.CASH),
+            method=validated_data.get("payment_method") or None,
         )
 
 

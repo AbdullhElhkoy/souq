@@ -18,8 +18,31 @@ class CheckoutScreen extends StatefulWidget {
 
 class _CheckoutScreenState extends State<CheckoutScreen> {
   final _notes = TextEditingController();
-  String _method = 'cash';
+  PaymentMethods _methods = PaymentMethods.fallback;
+  late String _method = _methods.defaultMethod;
   bool _placing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadMethods();
+  }
+
+  /// The server decides what is payable: online only, unless cash is on.
+  Future<void> _loadMethods() async {
+    try {
+      final methods = await context.read<ApiClient>().paymentMethods();
+      if (!mounted || methods.methods.isEmpty) return;
+      setState(() {
+        _methods = methods;
+        if (!methods.methods.contains(_method)) {
+          _method = methods.defaultMethod;
+        }
+      });
+    } on ApiException {
+      // keep the fallback (card only); the server would refuse anything else
+    }
+  }
 
   @override
   void dispose() {
@@ -86,16 +109,12 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
           Card(
             child: Column(
               children: [
-                _MethodTile(
-                  label: 'كاش عند التسليم',
-                  selected: _method == 'cash',
-                  onTap: () => setState(() => _method = 'cash'),
-                ),
-                _MethodTile(
-                  label: 'بطاقة (تجريبي)',
-                  selected: _method == 'card',
-                  onTap: () => setState(() => _method = 'card'),
-                ),
+                for (final method in _methods.methods)
+                  _MethodTile(
+                    label: _methodLabel(method),
+                    selected: _method == method,
+                    onTap: () => setState(() => _method = method),
+                  ),
               ],
             ),
           ),
@@ -165,6 +184,21 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   }
 }
 
+
+String _methodLabel(String method) {
+  switch (method) {
+    case 'card':
+      return 'بطاقة (أونلاين)';
+    case 'wallet':
+      return 'محفظة';
+    case 'instapay':
+      return 'إنستاباي';
+    case 'cash':
+      return 'كاش عند التسليم';
+    default:
+      return method;
+  }
+}
 
 class _MethodTile extends StatelessWidget {
   const _MethodTile({

@@ -42,6 +42,26 @@ ApiClient apiForRole(String role) {
             'pending_revenue': '40.00',
           },
         });
+      } else if (path.endsWith('/rider/dashboard/')) {
+        body = jsonEncode({
+          'wallet_balance': '60.00',
+          'today': {'deliveries': 2, 'earnings': '60.00', 'live': 1},
+          'live': [
+            {
+              'id': 3,
+              'order_id': 9,
+              'status': 'assigned',
+              'fee': '30.00',
+              'items_count': 3,
+              'buyer_address': '١٢ شارع الجمهورية',
+              'notes': '',
+              'stores': [
+                {'name': 'خضار الأمانة', 'address': 'شارع الجيش', 'phone': ''}
+              ],
+            },
+          ],
+          'history': [],
+        });
       } else if (path.endsWith('/cities/')) {
         body = jsonEncode([
           {
@@ -90,10 +110,14 @@ void main() {
     expect(find.text('لوحة المحل'), findsNothing);
   });
 
-  testWidgets('a driver sees the rider placeholder, not the shop', (tester) async {
+  testWidgets('a driver lands on the rider home, not the shop or the market',
+      (tester) async {
     await startAs(tester, 'driver');
 
-    expect(find.text('شاشة الدليفري لسه بتتبني'), findsOneWidget);
+    expect(find.text('شغل الدليفري'), findsOneWidget);
+    expect(find.text('رحلات شغالة'), findsOneWidget);
+    expect(find.text('طلب #9'), findsOneWidget);
+    expect(find.textContaining('هتكسب'), findsOneWidget);
     expect(find.text('لوحة المحل'), findsNothing);
     expect(find.text('اختار مدينتك'), findsNothing);
   });

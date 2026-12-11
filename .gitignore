@@ -26,3 +26,6 @@ media/
 # OS noise
 .DS_Store
 Thumbs.db
+
+# Kotlin/Gradle local sessions (never commit)
+.kotlin/

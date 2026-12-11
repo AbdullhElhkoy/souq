@@ -277,3 +277,126 @@ class SellerDashboard {
     );
   }
 }
+
+/// One stop a rider collects from.
+class RiderStoreStop {
+  const RiderStoreStop({
+    required this.name,
+    this.address = '',
+    this.phone = '',
+  });
+
+  final String name;
+  final String address;
+  final String phone;
+
+  factory RiderStoreStop.fromJson(Map<String, dynamic> json) => RiderStoreStop(
+        name: json['name'] as String? ?? '',
+        address: json['address'] as String? ?? '',
+        phone: json['phone'] as String? ?? '',
+      );
+}
+
+/// A trip as the rider sees it: where to collect, where to drop, the fee.
+class RiderDelivery {
+  const RiderDelivery({
+    required this.id,
+    required this.orderId,
+    required this.status,
+    required this.fee,
+    this.itemsCount = 0,
+    this.buyerAddress = '',
+    this.notes = '',
+    this.stores = const [],
+    this.pickedUpAt,
+    this.deliveredAt,
+  });
+
+  final int id;
+  final int orderId;
+  final String status;
+  final double fee;
+  final int itemsCount;
+  final String buyerAddress;
+  final String notes;
+  final List<RiderStoreStop> stores;
+  final DateTime? pickedUpAt;
+  final DateTime? deliveredAt;
+
+  bool get isPickedUp => status == 'picked_up';
+  bool get isDelivered => status == 'delivered';
+
+  factory RiderDelivery.fromJson(Map<String, dynamic> json) => RiderDelivery(
+        id: json['id'] as int,
+        orderId: json['order_id'] as int? ?? 0,
+        status: json['status'] as String,
+        fee: _money(json['fee']),
+        itemsCount: json['items_count'] as int? ?? 0,
+        buyerAddress: json['buyer_address'] as String? ?? '',
+        notes: json['notes'] as String? ?? '',
+        stores: (json['stores'] as List<dynamic>? ?? const [])
+            .map((e) => RiderStoreStop.fromJson(e as Map<String, dynamic>))
+            .toList(),
+        pickedUpAt: json['picked_up_at'] == null
+            ? null
+            : DateTime.tryParse(json['picked_up_at'] as String)?.toLocal(),
+        deliveredAt: json['delivered_at'] == null
+            ? null
+            : DateTime.tryParse(json['delivered_at'] as String)?.toLocal(),
+      );
+}
+
+/// What the rider home shows: today's numbers, live trips, recent history.
+class RiderDashboard {
+  const RiderDashboard({
+    required this.walletBalance,
+    required this.deliveriesToday,
+    required this.earningsToday,
+    required this.liveCount,
+    required this.live,
+    required this.history,
+  });
+
+  final double walletBalance;
+  final int deliveriesToday;
+  final double earningsToday;
+  final int liveCount;
+  final List<RiderDelivery> live;
+  final List<RiderDelivery> history;
+
+  factory RiderDashboard.fromJson(Map<String, dynamic> json) {
+    final today = json['today'] as Map<String, dynamic>? ?? const {};
+    return RiderDashboard(
+      walletBalance: _money(json['wallet_balance']),
+      deliveriesToday: today['deliveries'] as int? ?? 0,
+      earningsToday: _money(today['earnings']),
+      liveCount: today['live'] as int? ?? 0,
+      live: (json['live'] as List<dynamic>? ?? const [])
+          .map((e) => RiderDelivery.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      history: (json['history'] as List<dynamic>? ?? const [])
+          .map((e) => RiderDelivery.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}
+
+
+/// What the server accepts at checkout. Online only by default; cash appears
+/// here only if the platform switched it on for a pilot.
+class PaymentMethods {
+  const PaymentMethods({required this.methods, required this.defaultMethod});
+
+  final List<String> methods;
+  final String defaultMethod;
+
+  static const PaymentMethods fallback =
+      PaymentMethods(methods: ['card'], defaultMethod: 'card');
+
+  factory PaymentMethods.fromJson(Map<String, dynamic> json) => PaymentMethods(
+        methods: (json['methods'] as List<dynamic>? ?? const ['card'])
+            .map((e) => e.toString())
+            .toList(),
+        defaultMethod: json['default'] as String? ?? 'card',
+      );
+}
