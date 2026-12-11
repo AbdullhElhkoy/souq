@@ -2,7 +2,8 @@
 
 A Django + DRF backend for the marketplace you described: buyers order from up
 to 3 local stores in one cart, one delivery rider fulfils the order, and the
-money is split between store, rider and the platform.
+money is split between store, rider and the platform. It ships with a Flutter
+buyer app in `app/`.
 
 Login is a phone number and a one-time code. There is no password anywhere.
 
@@ -28,6 +29,8 @@ market/views.py            the rest of the API
 market/admin.py            every model registered in /admin/
 market/tests/              71 tests
 market/management/commands/ seed_demo, expire_suborders, purge_otps
+
+app/                       Flutter buyer app (see "The buyer app" below)
 ```
 
 ### Roles
@@ -285,6 +288,12 @@ split into each wallet, partial refunds, store timeouts, the API endpoints, and
 the auth layer (happy path, wrong code, expired code, attempt limit, resend
 cooldown, hourly cap, replay, hashing, token refresh, and every role boundary).
 
+The app has its own suite:
+
+```bash
+cd app && flutter test
+```
+
 ### Housekeeping commands
 
 ```bash
@@ -375,6 +384,94 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/auth/request-otp/ 
 
 ---
 
+## The buyer app (Flutter)
+
+`app/` is the mobile app: phone login, city, stores, products, cart, checkout and
+order tracking. It is a buyer-only first pass.
+
+```
+login (request code -> verify)  ->  city picker  ->  store list  ->  store shelf
+   ->  cart (grouped by store, goods + 5 + 30)  ->  checkout  ->  order screen
+```
+
+The order screen shows each store's slice with its state and refreshes every five
+seconds, so the buyer watches a store accept and the rider pick up without
+touching anything.
+
+### Install Flutter
+
+Flutter 3.50 or newer (this was built and analysed with 3.50.3 / Dart 3.14.3).
+
+- **Windows:** download the SDK zip from
+  https://docs.flutter.dev/get-started/install/windows, unzip it somewhere you
+  own (not `C:\Program Files`, which needs admin rights), and add `flutter\bin`
+  to your PATH. Android Studio is the easy way to get the Android SDK and an
+  emulator.
+- **Linux:**
+
+  ```bash
+  git clone https://github.com/flutter/flutter.git -b stable ~/flutter
+  export PATH="$HOME/flutter/bin:$PATH"
+  flutter --version
+  ```
+
+  plus the Android SDK and JDK 17 for Android builds.
+
+Then run `flutter doctor` and fix whatever it flags; `flutter doctor
+--android-licenses` once for the Android SDK licences.
+
+### Point the app at your API
+
+The base URL is one constant, `lib/src/api/api_config.dart`, overridable at run
+time without editing code:
+
+```bash
+# Android emulator: 10.0.2.2 is the emulator's route to your machine's localhost
+flutter run
+
+# a real phone on the same Wi-Fi as your computer
+flutter run --dart-define=SOUQ_API_BASE_URL=http://192.168.1.20:8000/api
+```
+
+For a phone, start Django so it listens on the network too:
+
+```bash
+python manage.py runserver 0.0.0.0:8000
+```
+
+Get the computer's LAN IP with `ipconfig` (Windows) or `ip addr` (Linux), and
+keep the phone on the same network. `ALLOWED_HOSTS` already accepts any host in
+development.
+
+### Run it on an Android phone
+
+1. On the phone: Settings -> About phone -> tap "Build number" seven times, then
+   Developer options -> USB debugging on.
+2. Plug it in, accept the RSA prompt, confirm `flutter devices` sees it.
+3. `flutter run --dart-define=SOUQ_API_BASE_URL=http://<your-ip>:8000/api`.
+4. For a build you can keep: `flutter build apk --release
+   --dart-define=SOUQ_API_BASE_URL=...` then `flutter install`, or copy
+   `build/app/outputs/flutter-apk/app-release.apk` to the phone.
+
+Log in with a seeded number, e.g. `+201000000100` (buyer), and read the code in
+the Django console.
+
+### What was verified, and what was not
+
+Verified in the sandbox with Flutter 3.50.3 and Dart 3.14.3:
+
+- `flutter analyze` -> **No issues found!**
+- `flutter test` -> **13 tests, all passed** (cart maths, the 3-store limit,
+  phone normalisation, and two widget tests: no stored token lands on the login
+  screen, a stored token is checked against `/me` and lands on the city list).
+- `flutter build bundle` -> built, `build/flutter_assets` produced.
+
+Not verified: the Android APK, and the app on a real device or emulator. I
+installed JDK 17 and Android SDK 36 and ran `flutter build apk --debug`; Gradle
+was killed twice with "Gradle build daemon disappeared unexpectedly" because
+this sandbox has 1.9 GB of RAM, below what an Android build needs. So the code
+compiles and analyses clean, but the first `flutter run` will be yours.
+
 ## Moving to PostGIS later
 
 Location is plain `latitude` / `longitude` decimals plus a `City` foreign key on
@@ -407,7 +504,8 @@ Additive migrations only, no model rewrite.
 - **Ratings affecting anything.** Stored, never averaged, nobody suspended.
 - **Subscription billing.** The model exists with plans and dates; nothing
   charges or expires it.
-- **A front end.** This is API + admin. The Flutter app is a separate job.
+- **Seller and rider screens.** The Flutter app in `app/` is the buyer side
+  only: no store dashboard, no rider app.
 - **Deployment.** No Docker, no gunicorn config, no settings split, `DEBUG=True`,
   a throwaway `SECRET_KEY`, `ALLOWED_HOSTS = ["*"]`. All of that must change
   before this is exposed to the internet. `HTTPS` and `SECURE_*` settings are

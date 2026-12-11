@@ -1,0 +1,276 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../models/models.dart';
+
+/// Anything the server said no to, in a form the UI can show as-is.
+class ApiException implements Exception {
+  ApiException(this.message, {this.statusCode, this.code});
+
+  final String message;
+  final int? statusCode;
+  final String? code;
+
+  bool get isUnauthorized => statusCode == 401;
+
+  @override
+  String toString() => message;
+}
+
+class AuthTokens {
+  const AuthTokens({required this.access, required this.refresh});
+
+  final String access;
+  final String refresh;
+}
+
+class LoginResult {
+  const LoginResult({
+    required this.tokens,
+    required this.user,
+    required this.created,
+  });
+
+  final AuthTokens tokens;
+  final AppUser user;
+  final bool created;
+}
+
+/// A thin client over the سوق API: JSON in, JSON out, bearer token attached.
+class ApiClient {
+  ApiClient({required this.baseUrl, http.Client? client})
+      : _client = client ?? http.Client();
+
+  final String baseUrl;
+  final http.Client _client;
+
+  String? _access;
+  String? _refresh;
+
+  bool get hasSession => _access != null;
+
+  void useTokens({required String access, String? refresh}) {
+    _access = access;
+    if (refresh != null) _refresh = refresh;
+  }
+
+  void clearSession() {
+    _access = null;
+    _refresh = null;
+  }
+
+  Uri _uri(String path, [Map<String, String>? query]) {
+    final root = baseUrl.endsWith('/')
+        ? baseUrl.substring(0, baseUrl.length - 1)
+        : baseUrl;
+    final uri = Uri.parse('$root/$path');
+    return query == null || query.isEmpty
+        ? uri
+        : uri.replace(queryParameters: query);
+  }
+
+  Map<String, String> _headers({bool auth = true}) => {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        if (auth && _access != null) 'Authorization': 'Bearer $_access',
+      };
+
+  Future<dynamic> _send(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    Map<String, String>? query,
+    bool auth = true,
+  }) async {
+    final uri = _uri(path, query);
+
+    Future<http.Response> fire() {
+      switch (method) {
+        case 'GET':
+          return _client.get(uri, headers: _headers(auth: auth));
+        case 'POST':
+          return _client.post(
+            uri,
+            headers: _headers(auth: auth),
+            body: body == null ? null : jsonEncode(body),
+          );
+        default:
+          throw ArgumentError('Unsupported method $method');
+      }
+    }
+
+    var response = await fire();
+
+    // An expired access token gets one silent refresh, then the call is retried.
+    if (response.statusCode == 401 && auth && _refresh != null) {
+      if (await _refreshAccess()) {
+        response = await fire();
+      }
+    }
+
+    final decoded = _decode(response);
+    if (response.statusCode >= 400) {
+      throw _asException(decoded, response.statusCode);
+    }
+    return decoded;
+  }
+
+  dynamic _decode(http.Response response) {
+    if (response.body.isEmpty) return <String, dynamic>{};
+    try {
+      return jsonDecode(response.body);
+    } catch (_) {
+      return <String, dynamic>{'detail': response.body};
+    }
+  }
+
+  ApiException _asException(dynamic decoded, int statusCode) {
+    if (decoded is Map<String, dynamic>) {
+      final detail = decoded['detail'];
+      if (detail is String) {
+        return ApiException(
+          detail,
+          statusCode: statusCode,
+          code: decoded['code'] as String?,
+        );
+      }
+      final parts = <String>[];
+      decoded.forEach((key, value) {
+        if (value is List) {
+          parts.addAll(value.map((item) => item.toString()));
+        } else if (value is String) {
+          parts.add(value);
+        }
+      });
+      if (parts.isNotEmpty) {
+        return ApiException(parts.join('\n'), statusCode: statusCode);
+      }
+    }
+    return ApiException('حصلت مشكلة غير متوقعة ($statusCode)',
+        statusCode: statusCode);
+  }
+
+  Future<bool> _refreshAccess() async {
+    final refresh = _refresh;
+    if (refresh == null) return false;
+    final response = await _client.post(
+      _uri('auth/refresh/'),
+      headers: const {'Content-Type': 'application/json'},
+      body: jsonEncode({'refresh': refresh}),
+    );
+    if (response.statusCode != 200) {
+      clearSession();
+      return false;
+    }
+    final data = _decode(response);
+    if (data is Map<String, dynamic> && data['access'] is String) {
+      _access = data['access'] as String;
+      return true;
+    }
+    clearSession();
+    return false;
+  }
+
+  // -- auth ---------------------------------------------------------------
+
+  Future<Map<String, dynamic>> requestOtp(String phone) async {
+    final data = await _send(
+      'POST',
+      'auth/request-otp/',
+      body: {'phone': phone},
+      auth: false,
+    );
+    return data as Map<String, dynamic>;
+  }
+
+  Future<LoginResult> verifyOtp({
+    required String phone,
+    required String code,
+  }) async {
+    final data = await _send(
+      'POST',
+      'auth/verify-otp/',
+      body: {'phone': phone, 'code': code},
+      auth: false,
+    ) as Map<String, dynamic>;
+
+    final tokens = AuthTokens(
+      access: data['access'] as String,
+      refresh: data['refresh'] as String,
+    );
+    useTokens(access: tokens.access, refresh: tokens.refresh);
+    return LoginResult(
+      tokens: tokens,
+      user: AppUser.fromJson(data['user'] as Map<String, dynamic>),
+      created: data['created'] as bool? ?? false,
+    );
+  }
+
+  Future<AppUser> me() async {
+    final data = await _send('GET', 'auth/me/') as Map<String, dynamic>;
+    return AppUser.fromJson(data);
+  }
+
+  // -- catalogue ----------------------------------------------------------
+
+  Future<List<City>> cities() async {
+    final data = await _send('GET', 'cities/', auth: false) as List<dynamic>;
+    return data
+        .map((item) => City.fromJson(item as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<List<Store>> storesInCity(String citySlug) async {
+    final data = await _send(
+      'GET',
+      'stores/',
+      query: {'city': citySlug},
+      auth: false,
+    ) as List<dynamic>;
+    return data
+        .map((item) => Store.fromJson(item as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<List<Product>> productsOfStore(int storeId) async {
+    final data = await _send(
+      'GET',
+      'products/',
+      query: {'store': '$storeId'},
+      auth: false,
+    ) as List<dynamic>;
+    return data
+        .map((item) => Product.fromJson(item as Map<String, dynamic>))
+        .toList();
+  }
+
+  // -- orders -------------------------------------------------------------
+
+  Future<Order> createOrder({
+    required int cityId,
+    required List<Map<String, int>> items,
+    String notes = '',
+  }) async {
+    final data = await _send(
+      'POST',
+      'orders/',
+      body: {'city': cityId, 'items': items, 'notes': notes},
+    ) as Map<String, dynamic>;
+    return Order.fromJson(data);
+  }
+
+  Future<Order> payOrder(int orderId, {String method = 'cash'}) async {
+    final data = await _send(
+      'POST',
+      'orders/$orderId/pay/',
+      body: {'method': method},
+    ) as Map<String, dynamic>;
+    return Order.fromJson(data);
+  }
+
+  Future<Order> order(int orderId) async {
+    final data = await _send('GET', 'orders/$orderId/') as Map<String, dynamic>;
+    return Order.fromJson(data);
+  }
+}
