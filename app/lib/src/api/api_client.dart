@@ -572,5 +572,38 @@ class ApiClient {
 
   Map<String, String> authHeaders() => _headers(auth: true);
 
+
+  /// Open a payment attempt with the server's gateway.
+  ///
+  /// The order is not paid by this call: the buyer pays on the gateway's page,
+  /// and the gateway's callback is what marks the order paid.
+  Future<PaymentIntent> startPayment(
+    int orderId, {
+    String? method,
+    String returnUrl = '',
+  }) async {
+    final data = await _send(
+      'POST',
+      'orders/$orderId/pay/intent/',
+      body: {'method': ?method, 'return_url': returnUrl},
+    ) as Map<String, dynamic>;
+    return PaymentIntent.fromJson(data);
+  }
+
+  /// Development only: make the fake gateway send its signed callback.
+  Future<String> simulatePayment(
+    int orderId, {
+    String outcome = 'success',
+    String eventId = '',
+  }) async {
+    final data = await _send(
+      'POST',
+      'payments/fake/simulate/$orderId/',
+      body: {'outcome': outcome, 'event_id': eventId},
+    ) as Map<String, dynamic>;
+    return data['status'] as String? ?? '';
+  }
+
 }
+
 

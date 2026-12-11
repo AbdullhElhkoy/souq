@@ -344,6 +344,10 @@ The flow is the same for all three:
 
 1. `POST /api/orders/<id>/pay/intent/` opens an attempt and returns a reference
    and, when the gateway has one, a `checkout_url`. The order is not touched.
+   The app opens that URL in the browser, then polls the order every two seconds
+   until it is paid; with the fake provider it asks you to simulate a success or
+   a failure instead of opening anything, so the whole path is testable offline.
+   An unpaid attempt keeps the cart, so the buyer can try again.
 2. The gateway calls back on `POST /api/payments/webhook/<provider>/`. The
    provider verifies the signature (HMAC-SHA256 for the fake one, Paymob's own
    HMAC-SHA512 field concatenation for theirs) before anything else. An
@@ -795,13 +799,14 @@ the Django console.
 Verified in the sandbox with Flutter 3.50.3 and Dart 3.14.3:
 
 - `flutter analyze` -> **No issues found!**
-- `flutter test` -> **33 tests, all passed**: cart maths, the 3-store limit,
+- `flutter test` -> **35 tests, all passed**: cart maths, the 3-store limit,
   phone normalisation, role routing (seller -> dashboard, buyer -> cities,
   driver -> rider home), accept and reject through the real endpoints, the rider
   delivery screen (fee, store, buyer, note; pickup; drop-off), the verification
   card (pending, rejected, an expiring clearance, the upload), the policy list
   and accepting terms, reporting a product and a store, the rider card on a live
-  order and after delivery, and the two earlier widget tests (no token -> login screen; stored token -> `/me` then the city
+  order and after delivery, the checkout following a gateway redirect and a
+  failed payment, and the two earlier widget tests (no token -> login screen; stored token -> `/me` then the city
   list).
 - `flutter build bundle` -> built, `build/flutter_assets` produced.
 
@@ -836,9 +841,9 @@ Additive migrations only, no model rewrite.
   webhook, the idempotency and the refunds are all built and tested against the
   fake provider. Paymob is written but unexercised: no keys exist, so no real
   payment has ever run through it.
-- **A checkout screen that follows the redirect.** The API returns
-  `checkout_url`; the app still calls the direct pay endpoint, which only works
-  with `fake` or `manual`.
+- **A web view for the gateway page.** The app opens `checkout_url` in the
+  external browser and polls the order; with the fake provider it asks you to
+  simulate success or failure instead, so the whole flow runs locally.
 - **Automated payouts.** The ledger is correct; `settle_wallet` exists but
   nothing calls it on a schedule.
 - **SMS / push notifications** to store, rider or buyer when an order moves.

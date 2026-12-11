@@ -55,10 +55,10 @@ lib/src/screens/              login, cities, stores, store, cart, checkout, orde
 lib/src/widgets/              status chip, error retry, verification card,
                               report dialog, rider card
 lib/src/widgets/countdown.dart  the accept-deadline countdown
-test/                         33 tests: cart, phone, role routing, accept/reject,
+test/                         35 tests: cart, phone, role routing, accept/reject,
                               rider routing, rider pickup and drop-off, the
                               verification card, policies, reports, the rider
-                              card on an order
+                              card on an order, checkout via the gateway
 ```
 
 ## What is not in it yet
@@ -66,7 +66,9 @@ test/                         33 tests: cart, phone, role routing, accept/reject
 - A rider's trip list is short: live trips plus the last few done ones, no paging.
 - Creating a store from the app: a seller's store comes from the admin or the API.
 - Address picking at checkout: the order is created without an address.
-- Real payment: "card" is a label; the API records the payment, nothing charges.
+- Real payment: the checkout opens the gateway's page and waits for its
+  callback. With the fake provider it simulates the callback instead, so nothing
+  is charged; Paymob needs keys nobody has yet.
 - Reading the uploaded document: that is the platform's job, in the back office,
   not in this app.
 - Rating screen, order history, notifications.

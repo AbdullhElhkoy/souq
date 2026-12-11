@@ -677,3 +677,29 @@ class RiderProfile {
         photoUrl: json['photo_url'] as String?,
       );
 }
+
+/// One payment attempt with the server's gateway.
+class PaymentIntent {
+  const PaymentIntent({
+    required this.provider,
+    required this.reference,
+    required this.checkoutUrl,
+    required this.amount,
+  });
+
+  final String provider;
+  final String reference;
+  final String checkoutUrl;
+  final double amount;
+
+  /// The fake gateway has no page to visit: its checkout URL is a path on our
+  /// own API, so the app simulates the callback instead of opening a browser.
+  bool get isFake => provider == 'fake';
+
+  factory PaymentIntent.fromJson(Map<String, dynamic> json) => PaymentIntent(
+        provider: json['provider'] as String? ?? '',
+        reference: json['reference'] as String? ?? '',
+        checkoutUrl: json['checkout_url'] as String? ?? '',
+        amount: _money(json['amount']),
+      );
+}

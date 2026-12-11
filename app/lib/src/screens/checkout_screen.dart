@@ -1,16 +1,32 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../api/api_client.dart';
 import '../models/models.dart';
 import '../state/cart.dart';
 import 'order_screen.dart';
 
-/// Creates the order and pays it, then shows the order as it moves.
+/// Creates the order, sends the buyer to the gateway, then watches the order
+/// until the callback has paid it (or the attempt fails).
+///
+/// Nothing here marks an order paid: the gateway's signed callback does, on the
+/// server. The app only waits for the truth.
 class CheckoutScreen extends StatefulWidget {
-  const CheckoutScreen({super.key, required this.city});
+  const CheckoutScreen({
+    super.key,
+    required this.city,
+    this.pollAttempts = 20,
+    this.pollInterval = const Duration(seconds: 2),
+  });
 
   final City city;
+
+  /// How long to wait for the gateway's callback before giving up.
+  final int pollAttempts;
+  final Duration pollInterval;
 
   @override
   State<CheckoutScreen> createState() => _CheckoutScreenState();
@@ -21,6 +37,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   PaymentMethods _methods = PaymentMethods.fallback;
   late String _method = _methods.defaultMethod;
   bool _placing = false;
+  String? _waiting;
 
   @override
   void initState() {
@@ -63,19 +80,101 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         items: cart.apiItems,
         notes: _notes.text.trim(),
       );
-      final paid = await api.payOrder(order.id, method: _method);
-      cart.clear();
+      final intent = await api.startPayment(order.id, method: _method);
+
+      // the fake gateway has no page: simulate its callback instead
+      if (intent.isFake) {
+        await _runFakeCheckout(api, order.id);
+      } else if (intent.checkoutUrl.isNotEmpty) {
+        final opened = await launchUrl(
+          Uri.parse(intent.checkoutUrl),
+          mode: LaunchMode.externalApplication,
+        );
+        if (!opened) {
+          setState(() => _placing = false);
+          messenger.showSnackBar(
+            const SnackBar(content: Text('مش قادرين نفتح صفحة الدفع')),
+          );
+          return;
+        }
+      }
+
+      setState(() => _waiting = 'بنتأكد من الدفع...');
+      final paid = await _waitForPayment(api, order.id);
+      // only a paid order empties the cart; an unpaid one keeps it for a retry
+      if (paid != null) cart.clear();
       if (!mounted) return;
+      setState(() {
+        _waiting = null;
+        _placing = false;
+      });
+      if (paid == null) {
+        messenger.showSnackBar(
+          const SnackBar(
+            content: Text('الدفع لسه ما وصلش. الطلب محفوظ، تقدر تدفع من شاشة الطلب.'),
+          ),
+        );
+      }
       navigator.pushReplacement(
         MaterialPageRoute<void>(
-          builder: (_) => OrderScreen(orderId: paid.id, initial: paid),
+          builder: (_) => OrderScreen(orderId: order.id, initial: paid),
         ),
       );
     } on ApiException catch (e) {
       if (!mounted) return;
-      setState(() => _placing = false);
+      setState(() {
+        _placing = false;
+        _waiting = null;
+      });
       messenger.showSnackBar(SnackBar(content: Text(e.message)));
     }
+  }
+
+  /// Development only: ask the fake gateway to send a success callback.
+  Future<void> _runFakeCheckout(ApiClient api, int orderId) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final outcome = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('بوابة الدفع (تجريبي)'),
+        content: const Text(
+          'دي بوابة تجريبية للتطوير. اختار نتيجة الدفع عشان نجرب المسار كامل.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop('failure'),
+            child: const Text('فشل الدفع'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop('success'),
+            child: const Text('نجح الدفع'),
+          ),
+        ],
+      ),
+    );
+    if (outcome == null) {
+      throw ApiException('اتلغى الدفع');
+    }
+    final status = await api.simulatePayment(orderId, outcome: outcome);
+    if (status == 'failed') {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('الدفع فشل. الطلب لسه مش مدفوع.')),
+      );
+    }
+  }
+
+  /// Poll the order until the server says it is paid. Returns null on timeout.
+  Future<Order?> _waitForPayment(ApiClient api, int orderId) async {
+    for (var attempt = 0; attempt < widget.pollAttempts; attempt++) {
+      try {
+        final order = await api.order(orderId);
+        if (order.status != 'new') return order;
+      } on ApiException {
+        // keep waiting; a transient failure is not a payment result
+      }
+      await Future<void>.delayed(widget.pollInterval);
+    }
+    return null;
   }
 
   @override
@@ -156,7 +255,9 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.check),
-            label: Text(_placing ? 'جاري تنفيذ الطلب...' : 'أكد الطلب وادفع'),
+            label: Text(
+              _waiting ?? (_placing ? 'جاري تنفيذ الطلب...' : 'أكد الطلب وادفع'),
+            ),
           ),
         ],
       ),
