@@ -8,7 +8,7 @@ caller may not see comes back as 404 rather than as a hint that it exists.
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Sum
-from django.http import Http404
+from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -19,7 +19,23 @@ from rest_framework.reverse import reverse
 from rest_framework.views import APIView
 
 from . import services
-from .models import ZERO, City, Delivery, Order, Product, Rating, Store, SubOrder, User
+from .models import (
+    ZERO,
+    City,
+    Delivery,
+    DriverProfile,
+    Order,
+    Policy,
+    PolicyAcceptance,
+    Product,
+    Rating,
+    Report,
+    Store,
+    VerificationCheck,
+    VerificationDocument,
+    SubOrder,
+    User,
+)
 from .permissions import (
     IsAdmin,
     IsBuyerOrAdmin,
@@ -39,16 +55,28 @@ from .serializers import (
     AssignDriverSerializer,
     CitySerializer,
     DeliverySerializer,
+    DriverProfileSerializer,
     OrderCreateSerializer,
     OrderSerializer,
     PaySerializer,
+    PolicyAcceptanceSerializer,
+    PolicySerializer,
+    PolicySummarySerializer,
     ProductSerializer,
     RatingSerializer,
     RejectSerializer,
+    ReportActionSerializer,
+    ReportCreateSerializer,
+    ReportSerializer,
     RiderDeliverySerializer,
     StoreSerializer,
     SubOrderAdvanceSerializer,
     SubOrderSerializer,
+    VerificationCheckCreateSerializer,
+    VerificationDocumentSerializer,
+    VerificationDocumentUploadSerializer,
+    VerificationCheckSerializer,
+    VerificationDecisionSerializer,
     money_str,
     split_payload,
 )
@@ -83,6 +111,10 @@ class ApiRootView(APIView):
                 "products": reverse("product-list", request=request),
                 "orders": reverse("order-list", request=request),
                 "sub_orders": reverse("sub-order-detail", args=[1], request=request),
+                "payment_methods": reverse("payment-methods", request=request),
+                "policies": reverse("policy-list", request=request),
+                "reports": reverse("report-list", request=request),
+                "my_verification": reverse("my-verification", request=request),
                 "docs": "See README.md for the auth flow and endpoint list.",
             }
         )
@@ -440,6 +472,7 @@ class SellerDashboardView(APIView):
             return Response(
                 {
                     "store": None,
+                    "verification": services.verification_payload(request.user),
                     "wallet_balance": money_str(ZERO),
                     "today": {
                         "orders": 0,
@@ -476,6 +509,7 @@ class SellerDashboardView(APIView):
         return Response(
             {
                 "store": StoreSerializer(store, context={"request": request}).data,
+                "verification": services.verification_payload(request.user),
                 "wallet_balance": money_str(wallet.balance),
                 "today": {
                     "orders": subs.filter(created_at__date=today).count(),
@@ -565,6 +599,7 @@ class RiderDashboardView(APIView):
 
         return Response(
             {
+                "verification": services.verification_payload(request.user),
                 "wallet_balance": money_str(wallet.balance),
                 "today": {
                     "deliveries": done_today.count(),
@@ -608,3 +643,325 @@ class DeliveryPickupView(APIView):
                 ).data,
             }
         )
+
+
+# ---------------------------------------------------------------------------
+# Verification
+# ---------------------------------------------------------------------------
+
+
+class MyVerificationView(APIView):
+    """GET /api/verification/ - my own review state, and what I still owe.
+
+    A seller sees their store's status and the reason it was rejected; a rider
+    sees their profile's. Both get the list of policies they still have to
+    accept before the platform can verify them.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        payload = services.verification_payload(request.user)
+        audience = (
+            request.user.role
+            if request.user.role in (User.Role.SELLER, User.Role.DRIVER)
+            else None
+        )
+        required = []
+        if audience:
+            accepted = services.accepted_policies(request.user)
+            required = [
+                {"slug": policy.slug, "title_ar": policy.title_ar, "accepted": policy.slug in accepted}
+                for policy in Policy.objects.filter(is_active=True, audience=audience)
+            ]
+        payload["policies"] = required
+        return Response(payload)
+
+
+class AdminStoreVerificationView(APIView):
+    """POST /api/admin/stores/<id>/verification/  {"status": ..., "reason": ...}"""
+
+    permission_classes = [IsAdmin]
+
+    def post(self, request, pk):
+        store = get_object_or_404(Store, pk=pk)
+        serializer = VerificationDecisionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        run(
+            services.set_store_verification,
+            store,
+            serializer.validated_data["status"],
+            serializer.validated_data.get("reason", ""),
+            request.user,
+        )
+        store.refresh_from_db()
+        return Response(StoreSerializer(store, context={"request": request}).data)
+
+
+class AdminDriverListView(APIView):
+    """GET /api/admin/drivers/?status=<pending|verified|rejected> - the review queue."""
+
+    permission_classes = [IsAdmin]
+
+    def get(self, request):
+        profiles = DriverProfile.objects.select_related("user").order_by("-created_at")
+        status_filter = request.query_params.get("status")
+        if status_filter:
+            profiles = profiles.filter(verification_status=status_filter)
+        return Response(DriverProfileSerializer(profiles[:200], many=True).data)
+
+
+class AdminDriverVerificationView(APIView):
+    """POST /api/admin/drivers/<user id>/verification/  {"status": ..., "reason": ...}"""
+
+    permission_classes = [IsAdmin]
+
+    def post(self, request, pk):
+        user = get_object_or_404(User, pk=pk, role=User.Role.DRIVER)
+        serializer = VerificationDecisionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        run(
+            services.set_driver_verification,
+            user,
+            serializer.validated_data["status"],
+            serializer.validated_data.get("reason", ""),
+            request.user,
+        )
+        profile = services.driver_profile_for(user, create=False)
+        return Response(DriverProfileSerializer(profile).data)
+
+
+# ---------------------------------------------------------------------------
+# Policies
+# ---------------------------------------------------------------------------
+
+
+class PolicyListView(APIView):
+    """Public: the pages the app can show."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        policies = Policy.objects.filter(is_active=True)
+        audience = request.query_params.get("audience")
+        if audience:
+            policies = policies.filter(audience__in=[audience, Policy.Audience.ALL])
+        return Response(PolicySummarySerializer(policies, many=True).data)
+
+
+class MyPoliciesView(APIView):
+    """GET /api/policies/mine/ - what I have accepted, and when."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        acceptances = PolicyAcceptance.objects.filter(user=request.user).select_related("policy")
+        accepted = {a.policy.slug: a for a in acceptances}
+        rows = []
+        for policy in Policy.objects.filter(is_active=True):
+            acceptance = accepted.get(policy.slug)
+            rows.append(
+                {
+                    "slug": policy.slug,
+                    "title_ar": policy.title_ar,
+                    "audience": policy.audience,
+                    "version": policy.version,
+                    "requires_acceptance": policy.requires_acceptance,
+                    "accepted": acceptance is not None,
+                    "accepted_at": acceptance.accepted_at if acceptance else None,
+                }
+            )
+        return Response(rows)
+
+
+class PolicyDetailView(APIView):
+    """Public: one policy with its full text."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request, slug):
+        policy = get_object_or_404(Policy.objects.filter(is_active=True), slug=slug)
+        return Response(PolicySerializer(policy).data)
+
+
+class PolicyAcceptView(APIView):
+    """POST /api/policies/<slug>/accept/ - I agree, and here is who and when."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, slug):
+        policy = get_object_or_404(Policy.objects.filter(is_active=True), slug=slug)
+        ip = request.META.get("REMOTE_ADDR") or None
+        acceptance = services.accept_policy(request.user, policy, ip_address=ip)
+        return Response(PolicyAcceptanceSerializer(acceptance).data, status=status.HTTP_201_CREATED)
+
+
+# ---------------------------------------------------------------------------
+# Reports
+# ---------------------------------------------------------------------------
+
+
+class ReportListCreateView(APIView):
+    """POST /api/reports/ - flag a store or a product.
+
+    GET returns the caller's own reports; an admin gets the queue, newest first,
+    filtered with ?state=open|actioned|dismissed.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        reports = Report.objects.select_related("store", "product", "reporter", "handled_by")
+        if is_admin(request.user):
+            state_filter = request.query_params.get("state")
+            if state_filter:
+                reports = reports.filter(state=state_filter)
+        else:
+            reports = reports.filter(reporter=request.user)
+        return Response(ReportSerializer(reports[:200], many=True).data)
+
+    def post(self, request):
+        serializer = ReportCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        report = serializer.save(reporter=request.user)
+        return Response(ReportSerializer(report).data, status=status.HTTP_201_CREATED)
+
+
+class AdminReportActionView(APIView):
+    """POST /api/admin/reports/<id>/action/  {"action": ..., "note": ...}
+
+    Actioning unpublishes the product or suspends the store; dismissing leaves
+    it alone. Either way the row keeps who decided and why.
+    """
+
+    permission_classes = [IsAdmin]
+
+    def post(self, request, pk):
+        report = get_object_or_404(Report, pk=pk)
+        serializer = ReportActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        run(
+            services.resolve_report,
+            report,
+            serializer.validated_data["action"],
+            request.user,
+            serializer.validated_data.get("note", ""),
+        )
+        report.refresh_from_db()
+        return Response(ReportSerializer(report).data)
+
+
+class AdminVerificationCheckView(APIView):
+    """GET /api/admin/checks/?store=<id>|?driver=<id>  |  POST /api/admin/checks/
+
+    Records what was checked: the kind, the reference the admin wrote down, the
+    date, and when it expires. The certificate itself is never stored.
+    """
+
+    permission_classes = [IsAdmin]
+
+    def get(self, request):
+        checks = VerificationCheck.objects.select_related("store", "driver").order_by(
+            "-checked_at", "-id"
+        )
+        store = request.query_params.get("store")
+        driver = request.query_params.get("driver")
+        if store and store.isdigit():
+            checks = checks.filter(store_id=store)
+        if driver and driver.isdigit():
+            checks = checks.filter(driver_id=driver)
+        return Response(VerificationCheckSerializer(checks[:200], many=True).data)
+
+    def post(self, request):
+        serializer = VerificationCheckCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        check = run(
+            services.record_verification_check,
+            data["kind"],
+            data["reference"],
+            store=data.get("store"),
+            driver=data.get("driver"),
+            checked_at=data.get("checked_at"),
+            expires_at=data.get("expires_at"),
+            by=request.user,
+            note=data.get("note", ""),
+        )
+        return Response(VerificationCheckSerializer(check).data, status=status.HTTP_201_CREATED)
+
+
+# ---------------------------------------------------------------------------
+# Verification documents (private files)
+# ---------------------------------------------------------------------------
+
+
+class MyDocumentView(APIView):
+    """GET /api/verification/document/  |  POST the same path (multipart).
+
+    One current document per account: a new upload replaces the old one and the
+    old bytes are deleted at that moment. The response is metadata only.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        document = services.document_for(request.user)
+        if document is None:
+            return Response({"document": None})
+        return Response({"document": VerificationDocumentSerializer(document).data})
+
+    def post(self, request):
+        serializer = VerificationDocumentUploadSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        document = run(
+            services.save_verification_document,
+            request.user,
+            serializer.validated_data["file"],
+            serializer.validated_data["kind"],
+        )
+        return Response(
+            {"document": VerificationDocumentSerializer(document).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class AdminDocumentListView(APIView):
+    """GET /api/admin/documents/?review=&user= - what is waiting for a look."""
+
+    permission_classes = [IsAdmin]
+
+    def get(self, request):
+        documents = VerificationDocument.objects.select_related("user", "reviewed_by")
+        review = request.query_params.get("review")
+        if review:
+            documents = documents.filter(review=review)
+        user = request.query_params.get("user")
+        if user and user.isdigit():
+            documents = documents.filter(user_id=user)
+        return Response(VerificationDocumentSerializer(documents[:200], many=True).data)
+
+
+class AdminDocumentDownloadView(APIView):
+    """GET /api/admin/documents/<id>/file/ - staff only, streamed, never linked.
+
+    This is the only way to read a document. There is no static route, no public
+    URL, and the storage itself refuses to build one.
+    """
+
+    permission_classes = [IsAdmin]
+
+    def get(self, request, pk):
+        document = get_object_or_404(VerificationDocument, pk=pk)
+        if not document.file:
+            raise Http404("This document is no longer on file.")
+        filename = document.original_name or f"document-{document.pk}"
+        response = FileResponse(
+            document.file.open("rb"),
+            as_attachment=True,
+            filename=filename,
+            content_type=document.content_type or "application/octet-stream",
+        )
+        response["Cache-Control"] = "no-store"
+        return response

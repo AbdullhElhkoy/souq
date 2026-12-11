@@ -18,6 +18,45 @@ urlpatterns = [
     path("products/", views.ProductListView.as_view(), name="product-list"),
     path("products/new/", views.ProductCreateView.as_view(), name="product-create"),
     path("products/<int:pk>/", views.ProductDetailView.as_view(), name="product-detail"),
+    # verification, policies, reports
+    path("verification/", views.MyVerificationView.as_view(), name="my-verification"),
+    path("policies/", views.PolicyListView.as_view(), name="policy-list"),
+    path("policies/mine/", views.MyPoliciesView.as_view(), name="policy-mine"),
+    path("policies/<slug:slug>/", views.PolicyDetailView.as_view(), name="policy-detail"),
+    path(
+        "policies/<slug:slug>/accept/",
+        views.PolicyAcceptView.as_view(),
+        name="policy-accept",
+    ),
+    path("reports/", views.ReportListCreateView.as_view(), name="report-list"),
+    path("verification/document/", views.MyDocumentView.as_view(), name="my-document"),
+    path(
+        "admin/documents/",
+        views.AdminDocumentListView.as_view(),
+        name="admin-document-list",
+    ),
+    path(
+        "admin/documents/<int:pk>/file/",
+        views.AdminDocumentDownloadView.as_view(),
+        name="admin-document-file",
+    ),
+    path(
+        "admin/stores/<int:pk>/verification/",
+        views.AdminStoreVerificationView.as_view(),
+        name="admin-store-verification",
+    ),
+    path("admin/checks/", views.AdminVerificationCheckView.as_view(), name="admin-checks"),
+    path("admin/drivers/", views.AdminDriverListView.as_view(), name="admin-driver-list"),
+    path(
+        "admin/drivers/<int:pk>/verification/",
+        views.AdminDriverVerificationView.as_view(),
+        name="admin-driver-verification",
+    ),
+    path(
+        "admin/reports/<int:pk>/action/",
+        views.AdminReportActionView.as_view(),
+        name="admin-report-action",
+    ),
     # rider
     path("rider/dashboard/", views.RiderDashboardView.as_view(), name="rider-dashboard"),
     # seller

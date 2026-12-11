@@ -5,6 +5,8 @@ import '../api/api_client.dart';
 import '../models/models.dart';
 import '../state/session.dart';
 import '../widgets/error_retry.dart';
+import '../widgets/verification_card.dart';
+import 'policies_screen.dart';
 import 'seller_orders_screen.dart';
 import 'seller_products_screen.dart';
 
@@ -101,6 +103,13 @@ class _SellerHomeScreenState extends State<SellerHomeScreen> {
                       busy: _toggling,
                       onOpenChanged: _setOpen,
                     ),
+                    if (dashboard.verification != null) ...[
+                      const SizedBox(height: 12),
+                      VerificationCard(
+                        verification: dashboard.verification!,
+                        onChanged: _load,
+                      ),
+                    ],
                     const SizedBox(height: 12),
                     Card(
                       child: ListTile(
@@ -168,6 +177,19 @@ class _SellerHomeScreenState extends State<SellerHomeScreen> {
                       },
                       icon: const Icon(Icons.inventory_2_outlined),
                       label: const Text('المنتجات'),
+                    ),
+                    const SizedBox(height: 8),
+                    TextButton.icon(
+                      onPressed: () async {
+                        await Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const PoliciesScreen(audience: 'seller'),
+                          ),
+                        );
+                        await _load();
+                      },
+                      icon: const Icon(Icons.description_outlined),
+                      label: const Text('السياسات والشروط'),
                     ),
                   ],
                 ],

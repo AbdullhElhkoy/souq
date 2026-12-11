@@ -5,6 +5,7 @@ import '../api/api_client.dart';
 import '../models/models.dart';
 import '../state/cart.dart';
 import '../widgets/error_retry.dart';
+import '../widgets/report_dialog.dart';
 import 'cart_screen.dart';
 
 /// One store's shelf. Tapping + drops the product in the cart.
@@ -33,6 +34,34 @@ class _StoreScreenState extends State<StoreScreen> {
     });
   }
 
+  Future<void> _reportStore() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final sent = await showReportDialog(
+      context,
+      storeId: widget.store.id,
+      title: 'المحل ${widget.store.name}',
+    );
+    if (sent) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('وصل البلاغ، فريق سوق هيراجعه')),
+      );
+    }
+  }
+
+  Future<void> _reportProduct(Product product) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final sent = await showReportDialog(
+      context,
+      productId: product.id,
+      title: product.name,
+    );
+    if (sent) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('وصل البلاغ، فريق سوق هيراجعه')),
+      );
+    }
+  }
+
   void _add(Product product) {
     final cart = context.read<Cart>();
     final messenger = ScaffoldMessenger.of(context);
@@ -57,6 +86,11 @@ class _StoreScreenState extends State<StoreScreen> {
       appBar: AppBar(
         title: Text(widget.store.name),
         actions: [
+          IconButton(
+            tooltip: 'بلّغ عن المحل',
+            onPressed: _reportStore,
+            icon: const Icon(Icons.flag_outlined),
+          ),
           IconButton(
             tooltip: 'السلة',
             onPressed: () => Navigator.of(context).push(
@@ -99,9 +133,19 @@ class _StoreScreenState extends State<StoreScreen> {
                         ? formatMoney(product.price)
                         : '${formatMoney(product.price)} / ${product.unit}',
                   ),
-                  trailing: IconButton.filledTonal(
-                    onPressed: () => _add(product),
-                    icon: const Icon(Icons.add),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: 'بلّغ عن المنتج',
+                        onPressed: () => _reportProduct(product),
+                        icon: const Icon(Icons.flag_outlined, size: 20),
+                      ),
+                      IconButton.filledTonal(
+                        onPressed: () => _add(product),
+                        icon: const Icon(Icons.add),
+                      ),
+                    ],
                   ),
                 ),
               );

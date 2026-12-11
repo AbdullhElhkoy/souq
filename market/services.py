@@ -15,14 +15,22 @@ from django.utils import timezone
 from .models import (
     ZERO,
     Delivery,
+    DriverProfile,
     Order,
     OrderItem,
     Payment,
+    Policy,
+    PolicyAcceptance,
     Product,
+    Report,
     Settlement,
+    Store,
     SubOrder,
     Transaction,
     User,
+    VerificationCheck,
+    VerificationDocument,
+    VerificationStatus,
     Wallet,
     money,
 )
@@ -189,6 +197,10 @@ def create_order(buyer, city, lines, address=None, notes="", method=None):
             raise ValidationError({"items": f"{product.name} is not available right now."})
         if not product.store.is_active:
             raise ValidationError({"items": f"{product.store.name} is not active."})
+        if not store_is_verified(product.store):
+            raise ValidationError(
+                {"items": f"{product.store.name} لسه تحت المراجعة، مش بيستقبل طلبات دلوقتي."}
+            )
         if product.store.city_id != city.id:
             raise ValidationError(
                 {"items": f"{product.name} is sold by a store in another city."}
@@ -356,6 +368,9 @@ def set_sub_order_status(sub_order: SubOrder, new_status: str):
                        f"Next step is '{expected}'."}
         )
 
+    if new_status == SubOrder.Status.ACCEPTED:
+        require_verified_store(sub_order.store)
+
     now = timezone.now()
     order = sub_order.order
     with db_transaction.atomic():
@@ -399,6 +414,7 @@ def assign_driver(order: Order, driver: User):
     """One rider per order. Every live slice must be ready first."""
     if driver.role != User.Role.DRIVER:
         raise ValidationError({"driver": "That user is not a driver."})
+    require_verified_driver(driver)
     if order.status in (Order.Status.DELIVERED, Order.Status.CLOSED_AFTER_RATING, Order.Status.CANCELLED):
         raise ValidationError({"order": f"Order is '{order.status}'."})
 
@@ -436,6 +452,7 @@ def mark_delivery_picked_up(delivery: Delivery):
     """
     if delivery.driver_id is None:
         raise ValidationError({"delivery": "Assign a driver before picking up."})
+    require_verified_driver(delivery.driver)
     if delivery.status not in (Delivery.Status.PENDING, Delivery.Status.ASSIGNED):
         raise ValidationError({"delivery": f"Delivery is '{delivery.status}'."})
 
@@ -682,3 +699,472 @@ def settle_wallet(user: User, note=""):
             reference=f"settlement:{settlement.id}",
         )
     return settlement
+
+
+# ---------------------------------------------------------------------------
+# Verification: who may trade on the platform
+# ---------------------------------------------------------------------------
+
+
+def store_is_verified(store: Store) -> bool:
+    return store.verification_status == VerificationStatus.VERIFIED
+
+
+def driver_profile_for(user: User, create: bool = True) -> DriverProfile | None:
+    """The rider's profile. A rider with no profile counts as not verified."""
+    if user is None or user.role != User.Role.DRIVER:
+        return None
+    if create:
+        profile, _ = DriverProfile.objects.get_or_create(user=user)
+        return profile
+    return DriverProfile.objects.filter(user=user).first()
+
+
+def driver_is_verified(user: User) -> bool:
+    profile = driver_profile_for(user, create=False)
+    return bool(profile and profile.is_verified)
+
+
+def require_verified_store(store: Store) -> None:
+    if not store_is_verified(store):
+        raise ValidationError(
+            {
+                "store": f"متجر «{store.name}» لسه تحت المراجعة. "
+                "مش هينشر منتجات ولا يستقبل طلبات غير بعد التفعيل."
+            }
+        )
+
+
+def require_verified_driver(user: User) -> None:
+    if not driver_is_verified(user):
+        raise ValidationError(
+            {"driver": "حساب المندوب لسه تحت المراجعة، مش هيتعيّن له طلب غير بعد التفعيل."}
+        )
+
+
+def accepted_policies(user: User) -> set:
+    return set(
+        PolicyAcceptance.objects.filter(user=user).values_list("policy__slug", flat=True)
+    )
+
+
+def require_policy_acceptance(user: User, audience: str) -> None:
+    """A seller or a rider must have accepted their own terms."""
+    needed = Policy.objects.filter(is_active=True, audience=audience)
+    accepted = accepted_policies(user)
+    missing = [p for p in needed if p.slug not in accepted]
+    if missing:
+        titles = "، ".join(p.title_ar for p in missing)
+        raise ValidationError({"policies": f"لازم توافق على {titles} قبل التفعيل."})
+
+
+def _checks_for(store=None, driver=None):
+    return VerificationCheck.objects.filter(
+        **({"store": store} if store is not None else {"driver": driver})
+    )
+
+
+def check_state(store=None, driver=None) -> list:
+    """Every required check with whether it is there, and how long it lasts.
+
+    The document is never stored: only the reference the admin wrote down and
+    the dates. A missing or expired check is what holds verification back.
+    """
+    required = (
+        VerificationCheck.REQUIRED_FOR_STORE
+        if store is not None
+        else VerificationCheck.REQUIRED_FOR_DRIVER
+    )
+    latest = {}
+    for check in _checks_for(store=store, driver=driver).order_by("checked_at", "id"):
+        latest[check.kind] = check  # last one wins, so a renewal replaces the old one
+
+    rows = []
+    for kind in required:
+        check = latest.get(kind)
+        rows.append(
+            {
+                "kind": kind,
+                "label": VerificationCheck.Kind(kind).label,
+                "present": check is not None,
+                "reference": check.reference if check else "",
+                "checked_at": check.checked_at if check else None,
+                "expires_at": check.expires_at if check else None,
+                "expired": bool(check and check.is_expired),
+                "days_left": check.days_left if check else None,
+                "expiring_soon": bool(check and check.expiring_soon),
+            }
+        )
+    return rows
+
+
+def missing_checks(store=None, driver=None) -> list:
+    return [row["kind"] for row in check_state(store=store, driver=driver) if not row["present"]]
+
+
+def require_checks(store=None, driver=None) -> None:
+    """Refuse verification while a required check is missing or out of date."""
+    rows = check_state(store=store, driver=driver)
+    problems = []
+    for row in rows:
+        if not row["present"]:
+            problems.append(f"{row['label']} - مش متسجل")
+        elif row["expired"]:
+            problems.append(f"{row['label']} - منتهي في {row['expires_at']}")
+    if problems:
+        raise ValidationError({"checks": "ناقص قبل التفعيل: " + "، ".join(problems)})
+
+
+def record_verification_check(
+    kind: str,
+    reference: str,
+    store: Store = None,
+    driver: User = None,
+    checked_at=None,
+    expires_at=None,
+    by: User = None,
+    note: str = "",
+) -> VerificationCheck:
+    """Write down one check the platform team made. No document, just the facts."""
+    kind = VerificationCheck.Kind(kind)
+    if (store is None) == (driver is None):
+        raise ValidationError({"target": "A check belongs to one store or one rider."})
+    if store is not None and kind not in VerificationCheck.REQUIRED_FOR_STORE:
+        raise ValidationError({"kind": "That check does not apply to a store."})
+    if driver is not None and kind not in VerificationCheck.REQUIRED_FOR_DRIVER:
+        raise ValidationError({"kind": "That check does not apply to a rider."})
+    if not (reference or "").strip():
+        raise ValidationError({"reference": "اكتب رقم أو مرجع الشهادة."})
+
+    return VerificationCheck.objects.create(
+        store=store,
+        driver=driver,
+        kind=kind,
+        reference=reference.strip(),
+        checked_at=checked_at or timezone.localdate(),
+        expires_at=expires_at,
+        checked_by=by if (by and by.is_authenticated) else None,
+        note=(note or "").strip(),
+    )
+
+
+def missing_store_details(store: Store) -> list:
+    """The seller's contracting details the buyer must be able to see."""
+    fields = {
+        "phone": "رقم تليفون المحل",
+        "email": "إيميل المحل",
+        "address_text": "عنوان المحل",
+        "commercial_register_no": "رقم السجل التجاري",
+        "tax_card_no": "رقم البطاقة الضريبية",
+    }
+    return [label for field, label in fields.items() if not getattr(store, field, "")]
+
+
+def require_store_details(store: Store) -> None:
+    missing = missing_store_details(store)
+    if missing:
+        raise ValidationError(
+            {"store": "ناقص قبل التفعيل (بيظهر للمشتري قبل الشراء): " + "، ".join(missing)}
+        )
+
+
+def set_store_verification(store: Store, status: str, reason: str = "", by: User = None) -> Store:
+    """Verify, reject or send a store back to review.
+
+    Verification needs the seller terms accepted and both checks on record
+    (commercial register, shop visit), and it is refused naming what is missing.
+    """
+    status = VerificationStatus(status)
+    if status == VerificationStatus.VERIFIED:
+        require_policy_acceptance(store.owner, Policy.Audience.SELLER)
+        require_checks(store=store)
+        require_store_details(store)
+
+    store.verification_status = status
+    store.verification_reason = (reason or "").strip()
+    if status == VerificationStatus.VERIFIED:
+        store.verified_at = timezone.now()
+        store.verified_by = by if (by and by.is_authenticated) else None
+    else:
+        store.verified_at = None
+        store.verified_by = None
+    store.save(
+        update_fields=[
+            "verification_status",
+            "verification_reason",
+            "verified_at",
+            "verified_by",
+            "updated_at",
+        ]
+    )
+    document = document_for(store.owner)
+    if document is not None:
+        mark_document_reviewed(
+            document, accepted=(status == VerificationStatus.VERIFIED), by=by, note=reason
+        )
+    return store
+
+
+def set_driver_verification(user: User, status: str, reason: str = "", by: User = None) -> DriverProfile:
+    """The same review for a rider: rider terms accepted and a police clearance."""
+    if user.role != User.Role.DRIVER:
+        raise ValidationError({"driver": "That user is not a driver."})
+    status = VerificationStatus(status)
+    if status == VerificationStatus.VERIFIED:
+        require_policy_acceptance(user, Policy.Audience.RIDER)
+        require_checks(driver=user)
+
+    profile = driver_profile_for(user)
+    profile.verification_status = status
+    profile.verification_reason = (reason or "").strip()
+    if status == VerificationStatus.VERIFIED:
+        profile.verified_at = timezone.now()
+        profile.verified_by = by if (by and by.is_authenticated) else None
+    else:
+        profile.verified_at = None
+        profile.verified_by = None
+    profile.save(
+        update_fields=[
+            "verification_status",
+            "verification_reason",
+            "verified_at",
+            "verified_by",
+            "updated_at",
+        ]
+    )
+    document = document_for(user)
+    if document is not None:
+        mark_document_reviewed(
+            document, accepted=(status == VerificationStatus.VERIFIED), by=by, note=reason
+        )
+    return profile
+
+
+def document_payload(user: User) -> dict | None:
+    """What the owner may know about their own paper. Never a URL."""
+    document = document_for(user)
+    if document is None:
+        return None
+    return {
+        "kind": document.kind,
+        "kind_label": document.get_kind_display(),
+        "original_name": document.original_name,
+        "uploaded_at": document.uploaded_at,
+        "review": document.review,
+        "review_note": document.review_note,
+        "has_file": document.has_file,
+        "purged_at": document.purged_at,
+    }
+
+
+def verification_payload(user: User) -> dict:
+    """What the app shows a seller or a rider about their own review state.
+
+    State, the reason if it was refused, the checks with their expiry, what is
+    still missing, and which checks run out soon.
+    """
+    base = {
+        "role": user.role,
+        "status": None,
+        "reason": "",
+        "verified_at": None,
+        "checks": [],
+        "missing": [],
+        "expiring": [],
+    }
+    if user.role == User.Role.SELLER:
+        store = Store.objects.filter(owner=user).first()
+        if store is None:
+            return base
+        checks = check_state(store=store)
+        base.update(
+            {
+                "store_id": store.id,
+                "store_name": store.name,
+                "status": store.verification_status,
+                "reason": store.verification_reason,
+                "verified_at": store.verified_at,
+                "checks": checks,
+                "missing": [row["kind"] for row in checks if not row["present"]],
+                "expiring": [row for row in checks if row["expiring_soon"] or row["expired"]],
+                "document": document_payload(user),
+            }
+        )
+        return base
+
+    if user.role == User.Role.DRIVER:
+        profile = driver_profile_for(user, create=False)
+        if profile is None:
+            base["status"] = VerificationStatus.PENDING
+            base["missing"] = list(VerificationCheck.REQUIRED_FOR_DRIVER)
+            base["document"] = document_payload(user)
+            return base
+        checks = check_state(driver=user)
+        base.update(
+            {
+                "status": profile.verification_status,
+                "reason": profile.verification_reason,
+                "verified_at": profile.verified_at,
+                "vehicle": profile.vehicle,
+                "checks": checks,
+                "missing": [row["kind"] for row in checks if not row["present"]],
+                "expiring": [row for row in checks if row["expiring_soon"] or row["expired"]],
+                "document": document_payload(user),
+            }
+        )
+        return base
+
+    return base
+
+
+# ---------------------------------------------------------------------------
+# Policies and reports
+# ---------------------------------------------------------------------------
+
+
+def accept_policy(user: User, policy: Policy, ip_address=None) -> PolicyAcceptance:
+    acceptance, _ = PolicyAcceptance.objects.update_or_create(
+        user=user,
+        policy=policy,
+        defaults={
+            "version": policy.version,
+            "accepted_at": timezone.now(),
+            "ip_address": ip_address,
+        },
+    )
+    return acceptance
+
+
+def resolve_report(report: Report, action: str, by: User = None, note: str = "") -> Report:
+    """Work one report: unpublish the product, suspend the store, or dismiss it."""
+    action = Report.Action(action)
+    if report.state != Report.State.OPEN and action != Report.Action.DISMISS:
+        raise ValidationError({"state": "This report was already handled."})
+
+    with db_transaction.atomic():
+        if action == Report.Action.UNPUBLISH_PRODUCT:
+            if report.product_id is None:
+                raise ValidationError({"action": "That report is not about a product."})
+            Product.objects.filter(pk=report.product_id).update(is_available=False)
+            report.state = Report.State.ACTIONED
+        elif action == Report.Action.SUSPEND_STORE:
+            store_id = report.store_id or (report.product.store_id if report.product_id else None)
+            if store_id is None:
+                raise ValidationError({"action": "That report is not about a store."})
+            Store.objects.filter(pk=store_id).update(is_active=False)
+            report.state = Report.State.ACTIONED
+        else:
+            report.state = Report.State.DISMISSED
+
+        report.action_taken = action
+        report.resolution_note = (note or "").strip()
+        report.handled_by = by if (by and by.is_authenticated) else None
+        report.handled_at = timezone.now()
+        report.save(
+            update_fields=[
+                "state",
+                "action_taken",
+                "resolution_note",
+                "handled_by",
+                "handled_at",
+                "updated_at",
+            ]
+        )
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Verification documents (private)
+# ---------------------------------------------------------------------------
+
+
+def document_for(user: User):
+    return VerificationDocument.objects.filter(user=user).first()
+
+
+def save_verification_document(user: User, uploaded_file, kind: str) -> VerificationDocument:
+    """Store one document per account. A new upload replaces the old one."""
+    from .documents import validate_document
+
+    if user.role not in (User.Role.SELLER, User.Role.DRIVER):
+        raise ValidationError({"document": "Only a seller or a rider uploads a document."})
+    kind = VerificationDocument.Kind(kind)
+    validate_document(uploaded_file)
+
+    document = document_for(user)
+    if document is None:
+        document = VerificationDocument(user=user)
+
+    if document.file:
+        # the previous paper goes now, not later: one current document per account
+        try:
+            document.file.delete(save=False)
+        except FileNotFoundError:
+            pass
+
+    document.kind = kind
+    document.file = uploaded_file
+    document.original_name = (getattr(uploaded_file, "name", "") or "")[:255]
+    document.content_type = getattr(uploaded_file, "content_type", "") or ""
+    document.byte_size = getattr(uploaded_file, "size", 0) or 0
+    document.uploaded_at = timezone.now()
+    document.review = VerificationDocument.Review.PENDING
+    document.review_note = ""
+    document.reviewed_by = None
+    document.reviewed_at = None
+    document.purged_at = None
+    document.save()
+    return document
+
+
+def mark_document_reviewed(
+    document: VerificationDocument, accepted: bool, by: User = None, note: str = ""
+) -> VerificationDocument:
+    """Record the admin's decision on the paper itself, next to the account's."""
+    document.review = (
+        VerificationDocument.Review.ACCEPTED if accepted else VerificationDocument.Review.REJECTED
+    )
+    document.review_note = (note or "").strip()
+    document.reviewed_by = by if (by and by.is_authenticated) else None
+    document.reviewed_at = timezone.now()
+    document.save(
+        update_fields=["review", "review_note", "reviewed_by", "reviewed_at", "updated_at"]
+    )
+    return document
+
+
+def _account_verified_at(user: User):
+    """When this account was verified, whichever side it is on."""
+    if user.role == User.Role.SELLER:
+        store = Store.objects.filter(owner=user).first()
+        return store.verified_at if store else None
+    profile = driver_profile_for(user, create=False)
+    return profile.verified_at if profile else None
+
+
+def purge_verification_documents(now=None) -> dict:
+    """Delete the bytes of documents whose account was verified a week ago.
+
+    Idempotent: a second run finds nothing to do, and the metadata row is kept
+    either way. Nothing calls this automatically; it is a scheduled command.
+    """
+    from .documents import delete_document_file
+
+    now = now or timezone.now()
+    retention = int(getattr(settings, "VERIFICATION_DOCUMENT_RETENTION_DAYS", 7))
+    cutoff = now - timedelta(days=retention)
+
+    deleted, kept, failed = 0, 0, []
+    for document in VerificationDocument.objects.exclude(file="").select_related("user"):
+        verified_at = _account_verified_at(document.user)
+        if verified_at is None or verified_at > cutoff:
+            kept += 1
+            continue
+        try:
+            if delete_document_file(document):
+                deleted += 1
+            else:
+                kept += 1
+        except OSError as exc:  # storage trouble: leave the row for the next run
+            failed.append(f"{document.pk}: {exc}")
+    return {"deleted": deleted, "kept": kept, "failed": failed}

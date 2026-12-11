@@ -9,14 +9,21 @@ from .models import (
     Address,
     City,
     Delivery,
+    DriverProfile,
     Order,
     OrderItem,
     Payment,
+    Policy,
+    PolicyAcceptance,
     Product,
     Rating,
+    Report,
     Store,
     SubOrder,
     User,
+    VerificationCheck,
+    VerificationDocument,
+    VerificationStatus,
 )
 from .permissions import is_admin, order_participant_ids
 
@@ -113,10 +120,16 @@ class StoreSerializer(serializers.ModelSerializer):
             "latitude",
             "longitude",
             "phone",
+            "email",
+            "commercial_register_no",
+            "tax_card_no",
             "is_active",
             "is_open",
+            "verification_status",
+            "verification_reason",
+            "verified_at",
         ]
-        read_only_fields = ["id"]
+        read_only_fields = ["id", "verification_status", "verification_reason", "verified_at"]
         # the (owner, name) uniqueness is checked in validate() below, because the
         # auto validator would demand `owner` in the payload and it comes from the request
         validators = []
@@ -174,6 +187,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "description",
             "price",
             "unit",
+            "category",
             "is_available",
         ]
         read_only_fields = ["id"]
@@ -184,6 +198,25 @@ class ProductSerializer(serializers.ModelSerializer):
         if caller is not None and not is_admin(caller) and store.owner_id != caller.id:
             raise serializers.ValidationError("That store is not yours.")
         return store
+
+    def validate(self, attrs):
+        """A listing is checked for prohibited goods, and its store must be live."""
+        from .prohibited import check_product
+
+        instance = self.instance
+        store = attrs.get("store") or getattr(instance, "store", None)
+        request = self.context.get("request")
+        caller = getattr(request, "user", None)
+
+        publishing = instance is None or attrs.get("is_available", instance.is_available)
+        if store is not None and publishing and not is_admin(caller):
+            services.require_verified_store(store)
+
+        name = attrs.get("name", getattr(instance, "name", ""))
+        category = attrs.get("category", getattr(instance, "category", ""))
+        description = attrs.get("description", getattr(instance, "description", ""))
+        check_product(name, category, description)
+        return attrs
 
 
 class AddressSerializer(serializers.ModelSerializer):
@@ -425,3 +458,235 @@ class RatingSerializer(serializers.ModelSerializer):
         if ratee.id not in order_participant_ids(order):
             raise serializers.ValidationError({"ratee": "That person is not part of this order."})
         return attrs
+
+
+# ---------------------------------------------------------------------------
+# Verification, policies, reports
+# ---------------------------------------------------------------------------
+
+
+class VerificationDecisionSerializer(serializers.Serializer):
+    """What an admin sends to move a store or a rider through review."""
+
+    status = serializers.ChoiceField(choices=VerificationStatus.choices)
+    reason = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+class DriverProfileSerializer(serializers.ModelSerializer):
+    phone = serializers.CharField(source="user.phone", read_only=True)
+    full_name = serializers.CharField(source="user.full_name", read_only=True)
+
+    class Meta:
+        model = DriverProfile
+        fields = [
+            "id",
+            "user",
+            "phone",
+            "full_name",
+            "vehicle",
+            "verification_status",
+            "verification_reason",
+            "verified_at",
+        ]
+        read_only_fields = [
+            "id",
+            "user",
+            "phone",
+            "full_name",
+            "verification_status",
+            "verification_reason",
+            "verified_at",
+        ]
+
+
+class PolicySerializer(serializers.ModelSerializer):
+    """One policy page, with its text."""
+
+    class Meta:
+        model = Policy
+        fields = [
+            "id",
+            "slug",
+            "title_ar",
+            "title_en",
+            "audience",
+            "version",
+            "body_ar",
+            "is_draft",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+
+class PolicySummarySerializer(serializers.ModelSerializer):
+    """The list of policies, without the body."""
+
+    requires_acceptance = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = Policy
+        fields = [
+            "id",
+            "slug",
+            "title_ar",
+            "title_en",
+            "audience",
+            "version",
+            "requires_acceptance",
+            "is_draft",
+        ]
+        read_only_fields = fields
+
+
+class PolicyAcceptanceSerializer(serializers.ModelSerializer):
+    policy_slug = serializers.CharField(source="policy.slug", read_only=True)
+
+    class Meta:
+        model = PolicyAcceptance
+        fields = ["id", "policy", "policy_slug", "version", "accepted_at"]
+        read_only_fields = fields
+
+
+class ReportCreateSerializer(serializers.ModelSerializer):
+    """A report is about one store or one product, never both."""
+
+    class Meta:
+        model = Report
+        fields = ["id", "store", "product", "reason", "note", "state", "created_at"]
+        read_only_fields = ["id", "state", "created_at"]
+
+    def validate(self, attrs):
+        store = attrs.get("store")
+        product = attrs.get("product")
+        if (store is None) == (product is None):
+            raise serializers.ValidationError(
+                {"target": "البلاغ لازم يكون عن متجر أو منتج، واحد بس."}
+            )
+        if product is not None and store is None:
+            attrs["store"] = product.store
+        return attrs
+
+
+class ReportSerializer(serializers.ModelSerializer):
+    reporter_phone = serializers.CharField(source="reporter.phone", read_only=True)
+    store_name = serializers.CharField(source="store.name", read_only=True)
+    product_name = serializers.CharField(source="product.name", read_only=True)
+    handled_by_phone = serializers.CharField(source="handled_by.phone", read_only=True)
+
+    class Meta:
+        model = Report
+        fields = [
+            "id",
+            "reporter",
+            "reporter_phone",
+            "store",
+            "store_name",
+            "product",
+            "product_name",
+            "reason",
+            "note",
+            "state",
+            "action_taken",
+            "resolution_note",
+            "handled_by",
+            "handled_by_phone",
+            "handled_at",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class ReportActionSerializer(serializers.Serializer):
+    action = serializers.ChoiceField(choices=Report.Action.choices)
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+class VerificationCheckSerializer(serializers.ModelSerializer):
+    kind_label = serializers.CharField(source="get_kind_display", read_only=True)
+    store_name = serializers.CharField(source="store.name", read_only=True)
+    driver_phone = serializers.CharField(source="driver.phone", read_only=True)
+    expired = serializers.BooleanField(read_only=True)
+    expiring_soon = serializers.BooleanField(read_only=True)
+    days_left = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = VerificationCheck
+        fields = [
+            "id",
+            "store",
+            "store_name",
+            "driver",
+            "driver_phone",
+            "kind",
+            "kind_label",
+            "reference",
+            "checked_at",
+            "expires_at",
+            "expired",
+            "expiring_soon",
+            "days_left",
+            "note",
+        ]
+        read_only_fields = ["id", "expired", "expiring_soon", "days_left"]
+
+
+class VerificationCheckCreateSerializer(serializers.Serializer):
+    """What an admin fills in after making the check. No document is uploaded."""
+
+    store = serializers.PrimaryKeyRelatedField(
+        queryset=Store.objects.all(), required=False, allow_null=True
+    )
+    driver = serializers.PrimaryKeyRelatedField(
+        queryset=User.objects.all(), required=False, allow_null=True
+    )
+    kind = serializers.ChoiceField(choices=VerificationCheck.Kind.choices)
+    reference = serializers.CharField(max_length=120)
+    checked_at = serializers.DateField(required=False, allow_null=True)
+    expires_at = serializers.DateField(required=False, allow_null=True)
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+
+    def validate(self, attrs):
+        if (attrs.get("store") is None) == (attrs.get("driver") is None):
+            raise serializers.ValidationError(
+                {"target": "الشهادة تخص متجر أو مندوب، واحد بس."}
+            )
+        driver = attrs.get("driver")
+        if driver is not None and driver.role != User.Role.DRIVER:
+            raise serializers.ValidationError({"driver": "That user is not a driver."})
+        return attrs
+
+
+class VerificationDocumentSerializer(serializers.ModelSerializer):
+    """Metadata only. The file has no URL and this never returns one."""
+
+    kind_label = serializers.CharField(source="get_kind_display", read_only=True)
+    has_file = serializers.BooleanField(read_only=True)
+    user_phone = serializers.CharField(source="user.phone", read_only=True)
+    reviewed_by_phone = serializers.CharField(source="reviewed_by.phone", read_only=True)
+
+    class Meta:
+        model = VerificationDocument
+        fields = [
+            "id",
+            "user",
+            "user_phone",
+            "kind",
+            "kind_label",
+            "original_name",
+            "content_type",
+            "byte_size",
+            "uploaded_at",
+            "review",
+            "review_note",
+            "reviewed_by",
+            "reviewed_by_phone",
+            "reviewed_at",
+            "purged_at",
+            "has_file",
+        ]
+        read_only_fields = fields
+
+
+class VerificationDocumentUploadSerializer(serializers.Serializer):
+    kind = serializers.ChoiceField(choices=VerificationDocument.Kind.choices)
+    file = serializers.FileField()

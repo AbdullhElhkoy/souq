@@ -21,6 +21,11 @@ from django.db import models, transaction as db_transaction
 from django.db.models import F
 from django.utils import timezone
 
+from .documents import document_upload_path, private_document_storage
+
+#: how many days before a verification check expires we warn the seller/rider
+VERIFICATION_EXPIRY_WARNING_DAYS = 30
+
 MONEY_MAX_DIGITS = 12
 MONEY_DECIMAL_PLACES = 2
 ZERO = Decimal("0.00")
@@ -130,6 +135,14 @@ class User(AbstractBaseUser, PermissionsMixin):
         return self.role == self.Role.DRIVER
 
 
+class VerificationStatus(models.TextChoices):
+    """The review state of a store or a rider. Only `verified` may trade."""
+
+    PENDING = "pending", "Pending review"
+    VERIFIED = "verified", "Verified"
+    REJECTED = "rejected", "Rejected"
+
+
 class Store(TimeStampedModel):
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="stores")
     city = models.ForeignKey(City, on_delete=models.PROTECT, related_name="stores")
@@ -139,8 +152,27 @@ class Store(TimeStampedModel):
     latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     phone = models.CharField(max_length=20, blank=True)
+    # the seller's own details, shown to the buyer before contracting
+    email = models.EmailField(blank=True)
+    commercial_register_no = models.CharField(max_length=60, blank=True)
+    tax_card_no = models.CharField(max_length=60, blank=True)
     is_active = models.BooleanField(default=True)
     is_open = models.BooleanField(default=True)
+    # review state: a new store starts pending and may not publish or trade
+    verification_status = models.CharField(
+        max_length=10, choices=VerificationStatus.choices, default=VerificationStatus.PENDING
+    )
+    verification_reason = models.CharField(
+        max_length=255, blank=True, help_text="Shown to the seller: why it was rejected"
+    )
+    verified_at = models.DateTimeField(null=True, blank=True)
+    verified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="store_verifications",
+    )
 
     class Meta:
         ordering = ["name"]
@@ -151,6 +183,186 @@ class Store(TimeStampedModel):
     def __str__(self):
         return f"{self.name} - {self.city}"
 
+    @property
+    def is_verified(self) -> bool:
+        return self.verification_status == VerificationStatus.VERIFIED
+
+
+class DriverProfile(TimeStampedModel):
+    """The rider side of a user: what they ride, and whether they may work.
+
+    A rider with no profile, or with a status other than `verified`, cannot be
+    assigned an order and cannot pick one up. Verification is a review by the
+    platform team; no document upload yet.
+    """
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="driver_profile"
+    )
+    vehicle = models.CharField(max_length=60, blank=True, help_text="motorcycle, car, bicycle...")
+    verification_status = models.CharField(
+        max_length=10, choices=VerificationStatus.choices, default=VerificationStatus.PENDING
+    )
+    verification_reason = models.CharField(
+        max_length=255, blank=True, help_text="Shown to the rider: why it was rejected"
+    )
+    verified_at = models.DateTimeField(null=True, blank=True)
+    verified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="driver_verifications",
+    )
+
+    class Meta:
+        ordering = ["user_id"]
+        verbose_name = "driver profile"
+        verbose_name_plural = "driver profiles"
+
+    def __str__(self):
+        return f"{self.user_id} ({self.get_verification_status_display()})"
+
+    @property
+    def is_verified(self) -> bool:
+        return self.verification_status == VerificationStatus.VERIFIED
+
+
+class VerificationDocument(TimeStampedModel):
+    """The one paper an account has on file, and what is left of it afterwards.
+
+    A seller or a rider uploads a PDF or an image with a declared type. A new
+    upload replaces the old one (the old bytes are deleted at that moment). The
+    file is private: it lives outside the web root, has no URL, and is readable
+    only through a staff-only endpoint.
+
+    Seven days after the account is verified, `purge_verification_documents`
+    deletes the bytes and keeps this row, so what was checked, when, by whom and
+    until when all survive the document itself.
+    """
+
+    class Kind(models.TextChoices):
+        POLICE_CLEARANCE = "police_clearance", "Police clearance (فيش وتشغيل)"
+        COMMERCIAL_REGISTER = "commercial_register", "Commercial register"
+        OTHER = "other", "Something else"
+
+    class Review(models.TextChoices):
+        PENDING = "pending", "Not reviewed yet"
+        ACCEPTED = "accepted", "Accepted"
+        REJECTED = "rejected", "Rejected"
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="verification_document"
+    )
+    kind = models.CharField(max_length=30, choices=Kind.choices)
+    file = models.FileField(
+        upload_to=document_upload_path,
+        storage=private_document_storage,
+        max_length=255,
+        blank=True,
+    )
+    original_name = models.CharField(max_length=255, blank=True)
+    content_type = models.CharField(max_length=100, blank=True)
+    byte_size = models.PositiveIntegerField(default=0)
+    uploaded_at = models.DateTimeField(default=timezone.now)
+    review = models.CharField(max_length=10, choices=Review.choices, default=Review.PENDING)
+    review_note = models.CharField(max_length=255, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="documents_reviewed",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    #: set when the bytes are gone; the metadata above stays
+    purged_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-uploaded_at"]
+        verbose_name = "verification document"
+        verbose_name_plural = "verification documents"
+
+    def __str__(self):
+        state = "purged" if self.purged_at else ("on file" if self.file else "empty")
+        return f"{self.get_kind_display()} for {self.user_id} ({state})"
+
+    @property
+    def has_file(self) -> bool:
+        return bool(self.file)
+
+
+class VerificationCheck(TimeStampedModel):
+    """One thing the platform team actually checked, before saying yes.
+
+    The document itself is never stored: only what was checked, the reference
+    the admin wrote down, the date of the check and when it runs out. A rider
+    needs a police clearance (فيش وتشغيل); a store needs a commercial register
+    and a shop visit.
+    """
+
+    class Kind(models.TextChoices):
+        POLICE_CLEARANCE = "police_clearance", "Police clearance (فيش وتشغيل)"
+        COMMERCIAL_REGISTER = "commercial_register", "Commercial register"
+        SHOP_VISIT = "shop_visit", "Shop visit"
+
+    #: which checks each side must have before it can be verified
+    REQUIRED_FOR_DRIVER = [Kind.POLICE_CLEARANCE]
+    REQUIRED_FOR_STORE = [Kind.COMMERCIAL_REGISTER, Kind.SHOP_VISIT]
+
+    store = models.ForeignKey(
+        "Store", null=True, blank=True, on_delete=models.CASCADE, related_name="checks"
+    )
+    driver = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="verification_checks",
+    )
+    kind = models.CharField(max_length=30, choices=Kind.choices)
+    reference = models.CharField(
+        max_length=120, help_text="the number or note the admin wrote down"
+    )
+    checked_at = models.DateField(default=timezone.localdate)
+    expires_at = models.DateField(null=True, blank=True)
+    checked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="checks_recorded",
+    )
+    note = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        ordering = ["-checked_at", "-id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(store__isnull=False) | models.Q(driver__isnull=False),
+                name="check_targets_something",
+            ),
+        ]
+
+    def __str__(self):
+        target = self.store or self.driver
+        return f"{self.get_kind_display()} for {target}"
+
+    @property
+    def is_expired(self) -> bool:
+        return self.expires_at is not None and self.expires_at < timezone.localdate()
+
+    @property
+    def days_left(self):
+        if self.expires_at is None:
+            return None
+        return (self.expires_at - timezone.localdate()).days
+
+    @property
+    def expiring_soon(self) -> bool:
+        left = self.days_left
+        return left is not None and 0 <= left <= VERIFICATION_EXPIRY_WARNING_DAYS
+
 
 class Product(TimeStampedModel):
     store = models.ForeignKey(Store, on_delete=models.CASCADE, related_name="products")
@@ -158,6 +370,9 @@ class Product(TimeStampedModel):
     description = models.TextField(blank=True)
     price = models.DecimalField(max_digits=MONEY_MAX_DIGITS, decimal_places=MONEY_DECIMAL_PLACES)
     unit = models.CharField(max_length=30, blank=True, help_text="e.g. kilo, piece, box")
+    category = models.CharField(
+        max_length=60, blank=True, help_text="what kind of thing this is, e.g. groceries"
+    )
     is_available = models.BooleanField(default=True)
 
     class Meta:
@@ -165,6 +380,66 @@ class Product(TimeStampedModel):
 
     def __str__(self):
         return f"{self.name} ({self.price} EGP)"
+
+    def clean(self):
+        """Refuse prohibited goods wherever a product is saved, admin included."""
+        from .prohibited import check_product
+
+        check_product(self.name, self.category, self.description)
+
+
+# ---------------------------------------------------------------------------
+# Prohibited goods
+# ---------------------------------------------------------------------------
+
+
+class ProhibitedCategory(TimeStampedModel):
+    """A kind of thing the platform does not allow, e.g. weapons or tobacco."""
+
+    slug = models.SlugField(max_length=80, unique=True)
+    name = models.CharField(max_length=120)
+    name_ar = models.CharField(max_length=120)
+    note = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+        verbose_name_plural = "prohibited categories"
+
+    def __str__(self):
+        return self.name_ar or self.name
+
+
+class ProhibitedKeyword(TimeStampedModel):
+    """A word or phrase that marks a listing as prohibited.
+
+    `term_normalized` is filled in on save so matching does not depend on how
+    the seller typed the word (hamza forms, taa marbuta, diacritics, case).
+    """
+
+    category = models.ForeignKey(
+        ProhibitedCategory, on_delete=models.CASCADE, related_name="keywords"
+    )
+    term = models.CharField(max_length=80)
+    term_normalized = models.CharField(max_length=80, db_index=True, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["category_id", "term"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["category", "term_normalized"], name="unique_keyword_per_category"
+            ),
+        ]
+
+    def __str__(self):
+        return self.term
+
+    def save(self, *args, **kwargs):
+        from .prohibited import normalize_text
+
+        self.term_normalized = normalize_text(self.term)
+        super().save(*args, **kwargs)
 
 
 class Address(TimeStampedModel):
@@ -591,6 +866,69 @@ class Rating(TimeStampedModel):
         return f"{self.score}/5 for {self.ratee_id}"
 
 
+class Report(TimeStampedModel):
+    """A buyer (or anyone) flagging a store or one product.
+
+    An admin works the queue: actioning a report unpublishes the product or
+    suspends the store, and either way the row keeps who handled it and why.
+    """
+
+    class Reason(models.TextChoices):
+        PROHIBITED_ITEM = "prohibited_item", "Prohibited item"
+        COUNTERFEIT = "counterfeit", "Counterfeit goods"
+        SCAM = "scam", "Scam or fraud"
+        OFFENSIVE = "offensive", "Offensive content"
+        EXPIRED = "expired", "Expired or unsafe goods"
+        OTHER = "other", "Something else"
+
+    class State(models.TextChoices):
+        OPEN = "open", "Open"
+        ACTIONED = "actioned", "Actioned"
+        DISMISSED = "dismissed", "Dismissed"
+
+    class Action(models.TextChoices):
+        UNPUBLISH_PRODUCT = "unpublish_product", "Product unpublished"
+        SUSPEND_STORE = "suspend_store", "Store suspended"
+        DISMISS = "dismiss", "No action"
+
+    reporter = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="reports_made"
+    )
+    store = models.ForeignKey(
+        Store, null=True, blank=True, on_delete=models.CASCADE, related_name="reports"
+    )
+    product = models.ForeignKey(
+        Product, null=True, blank=True, on_delete=models.CASCADE, related_name="reports"
+    )
+    reason = models.CharField(max_length=20, choices=Reason.choices, default=Reason.PROHIBITED_ITEM)
+    note = models.CharField(max_length=500, blank=True)
+    state = models.CharField(max_length=10, choices=State.choices, default=State.OPEN)
+    action_taken = models.CharField(max_length=30, choices=Action.choices, blank=True)
+    resolution_note = models.CharField(max_length=255, blank=True)
+    handled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="reports_handled",
+    )
+    handled_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["state", "-created_at"])]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(store__isnull=False) | models.Q(product__isnull=False),
+                name="report_targets_something",
+            ),
+        ]
+
+    def __str__(self):
+        target = self.product or self.store
+        return f"{self.get_reason_display()} on {target} ({self.get_state_display()})"
+
+
 class Subscription(TimeStampedModel):
     """Sellers and riders pay a small recurring fee to be on the platform."""
 
@@ -620,6 +958,66 @@ class Subscription(TimeStampedModel):
     def is_current(self):
         now = timezone.now()
         return self.is_active and self.starts_at <= now <= self.ends_at
+
+
+# ---------------------------------------------------------------------------
+# Policies
+# ---------------------------------------------------------------------------
+
+
+class Policy(TimeStampedModel):
+    """A page of rules the app shows: terms, the prohibited list, privacy.
+
+    The text is a starting draft written for this project, not legal advice.
+    """
+
+    class Audience(models.TextChoices):
+        ALL = "all", "Everyone"
+        BUYER = "buyer", "Buyers"
+        SELLER = "seller", "Sellers"
+        RIDER = "rider", "Riders"
+
+    slug = models.SlugField(max_length=80, unique=True)
+    title_ar = models.CharField(max_length=150)
+    title_en = models.CharField(max_length=150, blank=True)
+    body_ar = models.TextField()
+    audience = models.CharField(max_length=10, choices=Audience.choices, default=Audience.ALL)
+    version = models.PositiveSmallIntegerField(default=1)
+    is_active = models.BooleanField(default=True)
+    #: a draft written for this project, not reviewed by a lawyer yet
+    is_draft = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["audience", "slug"]
+        verbose_name_plural = "policies"
+
+    def __str__(self):
+        return self.title_ar or self.slug
+
+    @property
+    def requires_acceptance(self) -> bool:
+        return self.audience in (self.Audience.SELLER, self.Audience.RIDER)
+
+
+class PolicyAcceptance(models.Model):
+    """Who accepted which policy, and when. One row per person per policy."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="policy_acceptances"
+    )
+    policy = models.ForeignKey(Policy, on_delete=models.CASCADE, related_name="acceptances")
+    version = models.PositiveSmallIntegerField(default=1)
+    accepted_at = models.DateTimeField(default=timezone.now)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-accepted_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["user", "policy"], name="one_acceptance_per_policy"),
+        ]
+
+    def __str__(self):
+        return f"{self.user_id} accepted {self.policy_id} v{self.version}"
 
 
 # ---------------------------------------------------------------------------

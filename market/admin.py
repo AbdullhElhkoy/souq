@@ -7,22 +7,32 @@ through its states and see the ledger lines that each step creates.
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
+from . import services
 from .models import (
     Address,
     City,
     Delivery,
+    DriverProfile,
     Order,
     OrderItem,
     Payment,
     PhoneOTP,
+    Policy,
+    PolicyAcceptance,
     Product,
+    ProhibitedCategory,
+    ProhibitedKeyword,
     Rating,
+    Report,
     Settlement,
     Store,
     SubOrder,
     Subscription,
     Transaction,
     User,
+    VerificationCheck,
+    VerificationDocument,
+    VerificationStatus,
     Wallet,
 )
 
@@ -72,16 +82,56 @@ class CityAdmin(admin.ModelAdmin):
 
 @admin.register(Store)
 class StoreAdmin(admin.ModelAdmin):
-    list_display = ("name", "owner", "city", "is_active", "is_open", "created_at")
-    list_filter = ("city", "is_active", "is_open")
+    list_display = (
+        "name",
+        "owner",
+        "city",
+        "verification_status",
+        "is_active",
+        "is_open",
+        "created_at",
+    )
+    list_filter = ("verification_status", "city", "is_active", "is_open")
     search_fields = ("name", "owner__phone", "owner__full_name")
     autocomplete_fields = ("owner",)
+    readonly_fields = ("verified_at", "verified_by")
+    actions = ("mark_verified", "mark_rejected", "send_back_to_review")
+
+    @admin.action(description="Mark selected stores verified")
+    def mark_verified(self, request, queryset):
+        done, refused = 0, []
+        for store in queryset:
+            try:
+                services.set_store_verification(
+                    store, VerificationStatus.VERIFIED, "", request.user
+                )
+                done += 1
+            except Exception as exc:  # the terms are not accepted yet
+                refused.append(f"{store.name}: {exc}")
+        self.message_user(request, f"{done} store(s) verified. " + " ".join(refused))
+
+    @admin.action(description="Mark selected stores rejected")
+    def mark_rejected(self, request, queryset):
+        for store in queryset:
+            services.set_store_verification(
+                store,
+                VerificationStatus.REJECTED,
+                "لم يستوفِ شروط سوق. راجع فريق الدعم.",
+                request.user,
+            )
+        self.message_user(request, f"{queryset.count()} store(s) rejected.")
+
+    @admin.action(description="Send selected stores back to review")
+    def send_back_to_review(self, request, queryset):
+        for store in queryset:
+            services.set_store_verification(store, VerificationStatus.PENDING, "", request.user)
+        self.message_user(request, f"{queryset.count()} store(s) back under review.")
 
 
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
-    list_display = ("name", "store", "price", "unit", "is_available")
-    list_filter = ("is_available", "store__city")
+    list_display = ("name", "store", "price", "unit", "category", "is_available")
+    list_filter = ("is_available", "store__city", "store__verification_status")
     search_fields = ("name", "store__name")
     list_select_related = ("store",)
 
@@ -195,3 +245,160 @@ class SubscriptionAdmin(admin.ModelAdmin):
     list_display = ("user", "plan", "amount", "starts_at", "ends_at", "is_active", "auto_renew")
     list_filter = ("plan", "is_active", "auto_renew")
     search_fields = ("user__phone",)
+
+
+@admin.register(DriverProfile)
+class DriverProfileAdmin(admin.ModelAdmin):
+    list_display = ("user", "vehicle", "verification_status", "verified_at", "created_at")
+    list_filter = ("verification_status",)
+    search_fields = ("user__phone", "user__full_name")
+    readonly_fields = ("verified_at", "verified_by")
+    actions = ("mark_verified", "mark_rejected")
+
+    @admin.action(description="Mark selected riders verified")
+    def mark_verified(self, request, queryset):
+        done, refused = 0, []
+        for profile in queryset.select_related("user"):
+            try:
+                services.set_driver_verification(
+                    profile.user, VerificationStatus.VERIFIED, "", request.user
+                )
+                done += 1
+            except Exception as exc:
+                refused.append(f"{profile.user.phone}: {exc}")
+        self.message_user(request, f"{done} rider(s) verified. " + " ".join(refused))
+
+    @admin.action(description="Mark selected riders rejected")
+    def mark_rejected(self, request, queryset):
+        for profile in queryset.select_related("user"):
+            services.set_driver_verification(
+                profile.user,
+                VerificationStatus.REJECTED,
+                "لم يستوفِ شروط سوق. راجع فريق الدعم.",
+                request.user,
+            )
+        self.message_user(request, f"{queryset.count()} rider(s) rejected.")
+
+
+class ProhibitedKeywordInline(admin.TabularInline):
+    model = ProhibitedKeyword
+    extra = 1
+    fields = ("term", "is_active")
+
+
+@admin.register(ProhibitedCategory)
+class ProhibitedCategoryAdmin(admin.ModelAdmin):
+    list_display = ("name_ar", "name", "slug", "is_active", "keyword_count")
+    list_filter = ("is_active",)
+    search_fields = ("name", "name_ar", "slug")
+    prepopulated_fields = {"slug": ("name",)}
+    inlines = [ProhibitedKeywordInline]
+
+    @admin.display(description="keywords")
+    def keyword_count(self, obj):
+        return obj.keywords.count()
+
+
+@admin.register(ProhibitedKeyword)
+class ProhibitedKeywordAdmin(admin.ModelAdmin):
+    list_display = ("term", "category", "is_active")
+    list_filter = ("category", "is_active")
+    search_fields = ("term", "term_normalized")
+
+
+@admin.register(Report)
+class ReportAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "reason",
+        "store",
+        "product",
+        "reporter",
+        "state",
+        "action_taken",
+        "created_at",
+    )
+    list_filter = ("state", "reason", "action_taken", "created_at")
+    search_fields = ("store__name", "product__name", "reporter__phone", "note")
+    readonly_fields = ("handled_by", "handled_at", "action_taken", "state", "resolution_note")
+    actions = ("unpublish_product", "suspend_store", "dismiss_reports")
+
+    @admin.action(description="Unpublish the reported product")
+    def unpublish_product(self, request, queryset):
+        for report in queryset:
+            if report.product_id:
+                services.resolve_report(report, Report.Action.UNPUBLISH_PRODUCT, request.user)
+        self.message_user(request, "Reported products unpublished.")
+
+    @admin.action(description="Suspend the reported store")
+    def suspend_store(self, request, queryset):
+        for report in queryset:
+            services.resolve_report(report, Report.Action.SUSPEND_STORE, request.user)
+        self.message_user(request, "Reported stores suspended.")
+
+    @admin.action(description="Dismiss the selected reports")
+    def dismiss_reports(self, request, queryset):
+        for report in queryset:
+            services.resolve_report(report, Report.Action.DISMISS, request.user)
+        self.message_user(request, "Reports dismissed.")
+
+
+@admin.register(Policy)
+class PolicyAdmin(admin.ModelAdmin):
+    list_display = ("title_ar", "slug", "audience", "version", "is_active", "updated_at")
+    list_filter = ("audience", "is_active")
+    search_fields = ("title_ar", "title_en", "slug", "body_ar")
+
+
+@admin.register(PolicyAcceptance)
+class PolicyAcceptanceAdmin(admin.ModelAdmin):
+    list_display = ("user", "policy", "version", "accepted_at", "ip_address")
+    list_filter = ("policy", "accepted_at")
+    search_fields = ("user__phone", "policy__slug")
+    readonly_fields = ("user", "policy", "version", "accepted_at", "ip_address")
+
+    def has_add_permission(self, request):
+        return False
+
+
+@admin.register(VerificationCheck)
+class VerificationCheckAdmin(admin.ModelAdmin):
+    list_display = ("kind", "store", "driver", "reference", "checked_at", "expires_at", "checked_by")
+    list_filter = ("kind", "checked_at")
+    search_fields = ("reference", "store__name", "driver__phone")
+    readonly_fields = ("checked_by", "created_at", "updated_at")
+
+
+@admin.register(VerificationDocument)
+class VerificationDocumentAdmin(admin.ModelAdmin):
+    """Metadata in the back office; the bytes only through the staff endpoint."""
+
+    list_display = ("user", "kind", "original_name", "byte_size", "uploaded_at", "review", "purged_at")
+    list_filter = ("kind", "review")
+    search_fields = ("user__phone", "user__full_name", "original_name")
+    readonly_fields = (
+        "user",
+        "kind",
+        "original_name",
+        "content_type",
+        "byte_size",
+        "uploaded_at",
+        "review",
+        "review_note",
+        "reviewed_by",
+        "reviewed_at",
+        "purged_at",
+        "has_file",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_file(self, obj):
+        return obj.has_file
+
+    @admin.display(description="file")
+    def file_state(self, obj):
+        if obj.purged_at:
+            return "deleted (metadata kept)"
+        return "on file" if obj.file else "missing"

@@ -138,6 +138,17 @@ OTP_AUTO_CREATE_USERS = True     # first successful login creates a buyer accoun
 DEFAULT_PAYMENT_METHOD = "card"
 ALLOW_CASH_ON_DELIVERY = False
 
+# --- Verification documents ---
+# A seller or a rider uploads one document (a police clearance, a commercial
+# register). It is written to a directory outside the web root and outside
+# MEDIA_ROOT, has no public URL, and is only readable through an admin-only
+# endpoint. Seven days after the account is verified the file is deleted by
+# `python manage.py purge_verification_documents`; the row keeps the metadata.
+# Nothing runs that command automatically: schedule it (cron, systemd timer).
+VERIFICATION_DOCS_ROOT = BASE_DIR / "private_verification_docs"
+VERIFICATION_DOCUMENT_MAX_BYTES = 5 * 1024 * 1024
+VERIFICATION_DOCUMENT_RETENTION_DAYS = 7
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,

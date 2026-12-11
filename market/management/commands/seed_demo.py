@@ -9,7 +9,18 @@ from decimal import Decimal
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
-from market.models import Address, City, Product, Store, Subscription, User
+from market import services
+from market.models import (
+    Address,
+    City,
+    Policy,
+    Product,
+    Store,
+    Subscription,
+    User,
+    VerificationCheck,
+    VerificationStatus,
+)
 
 
 class Command(BaseCommand):
@@ -56,14 +67,51 @@ class Command(BaseCommand):
             store, _ = Store.objects.get_or_create(
                 owner=owner,
                 name=store_name,
-                defaults={"city": city, "address_text": "شارع الجيش، شبين الكوم"},
+                defaults={
+                    "city": city,
+                    "address_text": "شارع الجيش، شبين الكوم",
+                    "phone": "+201000000002",
+                    "email": "store@souq.example",
+                    "commercial_register_no": "CR-DEMO-0001",
+                    "tax_card_no": "TAX-DEMO-0001",
+                },
             )
+            # the demo stores are already through review: terms accepted, checks on file
+            seller_policy = Policy.objects.filter(slug="terms-sellers").first()
+            if seller_policy is not None:
+                services.accept_policy(owner, seller_policy)
+            for kind, reference in (
+                (VerificationCheck.Kind.COMMERCIAL_REGISTER, "CR-DEMO-0001"),
+                (VerificationCheck.Kind.SHOP_VISIT, "VISIT-DEMO-0001"),
+            ):
+                if not store.checks.filter(kind=kind).exists():
+                    services.record_verification_check(
+                        kind, reference, store=store, checked_at=timezone.localdate()
+                    )
+            if store.verification_status != VerificationStatus.VERIFIED:
+                services.set_store_verification(store, VerificationStatus.VERIFIED)
+
             for product_name, price, unit in products:
                 Product.objects.get_or_create(
                     store=store,
                     name=product_name,
                     defaults={"price": Decimal(price), "unit": unit},
                 )
+
+        rider_policy = Policy.objects.filter(slug="terms-riders").first()
+        if rider_policy is not None:
+            services.accept_policy(driver, rider_policy)
+        if not driver.verification_checks.filter(
+            kind=VerificationCheck.Kind.POLICE_CLEARANCE
+        ).exists():
+            services.record_verification_check(
+                VerificationCheck.Kind.POLICE_CLEARANCE,
+                "PC-DEMO-0001",
+                driver=driver,
+                checked_at=timezone.localdate(),
+                expires_at=timezone.localdate() + timedelta(days=365),
+            )
+        services.set_driver_verification(driver, VerificationStatus.VERIFIED)
 
         Address.objects.get_or_create(
             user=buyer,

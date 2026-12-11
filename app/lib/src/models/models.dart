@@ -250,9 +250,11 @@ class SellerDashboard {
     required this.delivered,
     required this.revenue,
     required this.pendingRevenue,
+    this.verification,
   });
 
   final Store? store;
+  final Verification? verification;
   final double walletBalance;
   final int ordersToday;
   final int live;
@@ -274,6 +276,9 @@ class SellerDashboard {
       delivered: today['delivered'] as int? ?? 0,
       revenue: _money(today['revenue']),
       pendingRevenue: _money(today['pending_revenue']),
+      verification: json['verification'] is Map<String, dynamic>
+          ? Verification.fromJson(json['verification'] as Map<String, dynamic>)
+          : null,
     );
   }
 }
@@ -355,8 +360,10 @@ class RiderDashboard {
     required this.liveCount,
     required this.live,
     required this.history,
+    this.verification,
   });
 
+  final Verification? verification;
   final double walletBalance;
   final int deliveriesToday;
   final double earningsToday;
@@ -377,6 +384,9 @@ class RiderDashboard {
       history: (json['history'] as List<dynamic>? ?? const [])
           .map((e) => RiderDelivery.fromJson(e as Map<String, dynamic>))
           .toList(),
+      verification: json['verification'] is Map<String, dynamic>
+          ? Verification.fromJson(json['verification'] as Map<String, dynamic>)
+          : null,
     );
   }
 }
@@ -399,4 +409,202 @@ class PaymentMethods {
             .toList(),
         defaultMethod: json['default'] as String? ?? 'card',
       );
+}
+
+
+/// One thing the platform checked before saying yes. No document here: the
+/// reference the admin wrote down, the dates, and whether it is running out.
+class VerificationCheckState {
+  const VerificationCheckState({
+    required this.kind,
+    required this.label,
+    required this.present,
+    this.reference = '',
+    this.checkedAt,
+    this.expiresAt,
+    this.expired = false,
+    this.daysLeft,
+    this.expiringSoon = false,
+  });
+
+  final String kind;
+  final String label;
+  final bool present;
+  final String reference;
+  final DateTime? checkedAt;
+  final DateTime? expiresAt;
+  final bool expired;
+  final int? daysLeft;
+  final bool expiringSoon;
+
+  factory VerificationCheckState.fromJson(Map<String, dynamic> json) {
+    DateTime? parse(dynamic value) =>
+        value == null ? null : DateTime.tryParse('$value');
+    return VerificationCheckState(
+      kind: json['kind'] as String? ?? '',
+      label: json['label'] as String? ?? '',
+      present: json['present'] as bool? ?? false,
+      reference: json['reference'] as String? ?? '',
+      checkedAt: parse(json['checked_at']),
+      expiresAt: parse(json['expires_at']),
+      expired: json['expired'] as bool? ?? false,
+      daysLeft: json['days_left'] as int?,
+      expiringSoon: json['expiring_soon'] as bool? ?? false,
+    );
+  }
+}
+
+/// The paper the account has on file. The app never gets a link to it: there is
+/// no public URL, and only the platform team can open the file.
+class VerificationDocument {
+  const VerificationDocument({
+    required this.kind,
+    required this.kindLabel,
+    required this.originalName,
+    required this.review,
+    required this.hasFile,
+    this.reviewNote = '',
+    this.uploadedAt,
+    this.purgedAt,
+  });
+
+  final String kind;
+  final String kindLabel;
+  final String originalName;
+  final String review; // pending / accepted / rejected
+  final bool hasFile;
+  final String reviewNote;
+  final DateTime? uploadedAt;
+  final DateTime? purgedAt;
+
+  factory VerificationDocument.fromJson(Map<String, dynamic> json) {
+    DateTime? parse(dynamic value) =>
+        value == null ? null : DateTime.tryParse('$value');
+    return VerificationDocument(
+      kind: json['kind'] as String? ?? '',
+      kindLabel: json['kind_label'] as String? ?? '',
+      originalName: json['original_name'] as String? ?? '',
+      review: json['review'] as String? ?? 'pending',
+      hasFile: json['has_file'] as bool? ?? false,
+      reviewNote: json['review_note'] as String? ?? '',
+      uploadedAt: parse(json['uploaded_at']),
+      purgedAt: parse(json['purged_at']),
+    );
+  }
+}
+
+/// What a seller or a rider is told about their own review.
+class Verification {
+  const Verification({
+    required this.role,
+    required this.status,
+    required this.reason,
+    required this.checks,
+    required this.missing,
+    required this.expiring,
+    this.document,
+  });
+
+  final String role;
+  final String status; // pending / verified / rejected
+  final String reason;
+  final List<VerificationCheckState> checks;
+  final List<String> missing;
+  final List<VerificationCheckState> expiring;
+  final VerificationDocument? document;
+
+  bool get isVerified => status == 'verified';
+
+  String get statusLabel => switch (status) {
+        'verified' => 'مفعّل',
+        'rejected' => 'مرفوض',
+        _ => 'تحت المراجعة',
+      };
+
+  /// The checks still missing, as the short Arabic names the card shows.
+  List<String> get missingLabels => checks
+      .where((check) => !check.present)
+      .map((check) => check.label)
+      .toList();
+
+  factory Verification.fromJson(Map<String, dynamic> json) {
+    final checks = (json['checks'] as List<dynamic>? ?? const [])
+        .map((e) => VerificationCheckState.fromJson(e as Map<String, dynamic>))
+        .toList();
+    final expiring = (json['expiring'] as List<dynamic>? ?? const [])
+        .map((e) => VerificationCheckState.fromJson(e as Map<String, dynamic>))
+        .toList();
+    final document = json['document'];
+    return Verification(
+      role: json['role'] as String? ?? '',
+      status: json['status'] as String? ?? 'pending',
+      reason: json['reason'] as String? ?? '',
+      checks: checks,
+      missing: (json['missing'] as List<dynamic>? ?? const [])
+          .map((e) => '$e')
+          .toList(),
+      expiring: expiring,
+      document: document is Map<String, dynamic>
+          ? VerificationDocument.fromJson(document)
+          : null,
+    );
+  }
+}
+
+/// A page of rules the app shows. Sellers and riders accept theirs.
+class Policy {
+  const Policy({
+    required this.slug,
+    required this.titleAr,
+    required this.audience,
+    required this.version,
+    required this.requiresAcceptance,
+    this.bodyAr = '',
+    this.accepted = false,
+    this.acceptedAt,
+    this.isDraft = true,
+  });
+
+  final String slug;
+  final String titleAr;
+  final String audience;
+  final int version;
+  final bool requiresAcceptance;
+  final String bodyAr;
+  final bool accepted;
+  final DateTime? acceptedAt;
+  final bool isDraft;
+
+  factory Policy.fromJson(Map<String, dynamic> json) {
+    final acceptedAt = json['accepted_at'];
+    return Policy(
+      slug: json['slug'] as String? ?? '',
+      titleAr: json['title_ar'] as String? ?? '',
+      audience: json['audience'] as String? ?? 'all',
+      version: json['version'] as int? ?? 1,
+      requiresAcceptance: json['requires_acceptance'] as bool? ?? false,
+      bodyAr: json['body_ar'] as String? ?? '',
+      accepted: json['accepted'] as bool? ?? false,
+      isDraft: json['is_draft'] as bool? ?? true,
+      acceptedAt:
+          acceptedAt == null ? null : DateTime.tryParse('$acceptedAt'),
+    );
+  }
+}
+
+/// Why a report can be filed. The strings are what the API stores.
+class ReportReason {
+  const ReportReason(this.value, this.label);
+
+  final String value;
+  final String label;
+
+  static const List<ReportReason> all = [
+    ReportReason('prohibited_item', 'منتج ممنوع'),
+    ReportReason('counterfeit', 'منتج مقلد'),
+    ReportReason('scam', 'نصب أو احتيال'),
+    ReportReason('offensive', 'محتوى غير لائق'),
+    ReportReason('expired', 'منتهي الصلاحية أو غير آمن'),
+    ReportReason('other', 'حاجة تانية'),
+  ];
 }

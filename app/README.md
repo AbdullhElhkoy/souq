@@ -29,6 +29,11 @@ app uses `http://10.0.2.2:8000/api`, which is the Android emulator's route to
 the host machine. On a real phone, pass your computer's LAN IP as above, and
 start Django with `python manage.py runserver 0.0.0.0:8000`.
 
+Both sides also show their verification state and let them upload the one
+document the platform asks for (a PDF or an image). The app never receives a
+link to that file: it is private on the server and only the platform team can
+open it.
+
 The login code is printed by the Django console (no SMS is sent in
 development):
 
@@ -46,11 +51,13 @@ lib/src/state/session.dart    tokens in SharedPreferences, /me on start
 lib/src/state/cart.dart       cart rules: 3 stores max, goods + 5 + 30
 lib/src/screens/              login, cities, stores, store, cart, checkout, order,
                               seller_home, seller_orders, seller_products,
-                              rider_home, rider_delivery
-lib/src/widgets/              status chip, error retry
+                              rider_home, rider_delivery, policies
+lib/src/widgets/              status chip, error retry, verification card,
+                              report dialog
 lib/src/widgets/countdown.dart  the accept-deadline countdown
-test/                         22 tests: cart, phone, role routing, accept/reject,
-                              rider routing, rider pickup and drop-off
+test/                         30 tests: cart, phone, role routing, accept/reject,
+                              rider routing, rider pickup and drop-off, the
+                              verification card, policies, reports
 ```
 
 ## What is not in it yet
@@ -59,4 +66,6 @@ test/                         22 tests: cart, phone, role routing, accept/reject
 - Creating a store from the app: a seller's store comes from the admin or the API.
 - Address picking at checkout: the order is created without an address.
 - Real payment: "card" is a label; the API records the payment, nothing charges.
+- Reading the uploaded document: that is the platform's job, in the back office,
+  not in this app.
 - Rating screen, order history, notifications.

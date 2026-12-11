@@ -7,7 +7,7 @@ view returns 404 and never reveals that it exists.
 
 from rest_framework.permissions import BasePermission
 
-from .models import Delivery, Order, Product, Store, SubOrder, User
+from .models import Delivery, Order, Product, Store, SubOrder, User, VerificationStatus
 
 
 # ---------------------------------------------------------------------------
@@ -86,12 +86,17 @@ class IsStoreOwnerOrAdmin(BasePermission):
 
 
 def visible_stores(user):
+    """Public browsing only ever shows active, verified stores.
+
+    A store still under review is invisible to buyers, so nobody can order from
+    it even before the write paths refuse. Its owner still sees it.
+    """
     qs = Store.objects.select_related("owner", "city")
     if is_admin(user):
         return qs
     if is_seller(user):
         return qs.filter(owner=user)
-    return qs.filter(is_active=True)
+    return qs.filter(is_active=True, verification_status=VerificationStatus.VERIFIED)
 
 
 def visible_products(user):
@@ -100,7 +105,11 @@ def visible_products(user):
         return qs
     if is_seller(user):
         return qs.filter(store__owner=user)
-    return qs.filter(is_available=True, store__is_active=True)
+    return qs.filter(
+        is_available=True,
+        store__is_active=True,
+        store__verification_status=VerificationStatus.VERIFIED,
+    )
 
 
 def visible_orders(user):

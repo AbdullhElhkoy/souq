@@ -29,3 +29,6 @@ Thumbs.db
 
 # Kotlin/Gradle local sessions (never commit)
 .kotlin/
+
+# Verification documents (private, never committed)
+private_verification_docs/

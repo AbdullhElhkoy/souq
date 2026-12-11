@@ -17,9 +17,12 @@ ledger, and now the auth layer - is implemented and tested.
 
 ```
 manage.py / config/        settings (SQLite, Africa/Cairo, EGP rules, JWT, OTP)
-market/models.py           16 models: User, City, Store, Product, Address, Order,
+market/models.py           25 models: User, City, Store, Product, Address, Order,
                            SubOrder, OrderItem, Delivery, Payment, Wallet,
-                           Transaction, Settlement, Rating, Subscription, PhoneOTP
+                           Transaction, Settlement, Rating, Subscription, PhoneOTP,
+                           DriverProfile, VerificationCheck, VerificationDocument,
+                           ProhibitedCategory, ProhibitedKeyword, Report, Policy,
+                           PolicyAcceptance
 market/services.py         pricing, order state machine, refunds, ledger
 market/otp.py              issuing and checking login codes, rate limits
 market/sms.py              pluggable SMS backends (console in development)
@@ -27,7 +30,11 @@ market/permissions.py      who may do what, and the querysets each role can see
 market/auth_views.py       request-otp, verify-otp, me
 market/views.py            the rest of the API
 market/admin.py            every model registered in /admin/
-market/tests/              111 tests
+market/prohibited.py       the prohibited list matcher (Arabic normalisation)
+market/documents.py        private storage for verification documents
+market/content.py          seed_content: upserts the lists and the policies
+market/seed_data.py        the 16 prohibited categories and the 5 policy pages
+market/tests/              196 tests
 market/management/commands/ seed_demo, expire_suborders, purge_otps
 
 app/                       Flutter app: buyer, seller, rider (see below)
@@ -38,6 +45,89 @@ app/                       Flutter app: buyer, seller, rider (see below)
 One `User` table, one `role` field: `buyer`, `seller`, `driver`, `admin`.
 The identity is the phone number (`USERNAME_FIELD = "phone"`), stored in
 international format, e.g. `+201001234567`.
+
+### Who may trade: verification
+
+A store and a rider both start **pending**. Nothing a seller or a rider can do
+turns that into a yes: the platform team reviews and decides.
+
+| State | What it means |
+|---|---|
+| `pending` | under review; a store cannot publish products or take orders, a rider cannot be assigned or pick up |
+| `verified` | trading |
+| `rejected` | refused, with a reason the seller or rider sees in the app |
+
+Before an account can be verified it needs two things on record:
+
+1. **The terms accepted.** `terms-sellers` or `terms-riders`; acceptance stores
+   who accepted, when, and which version.
+2. **The checks the platform actually made.** A store needs a commercial
+   register and a shop visit. A rider needs a police clearance (فيش وتشغيل).
+   Each check records the kind, the reference number the admin wrote down, the
+   date it was checked and when it expires.
+
+A store also needs its contracting details on file before it can be verified,
+because the buyer has to see who they are buying from: shop phone, email,
+address, commercial register number and tax card number. They are on the public
+store page (`GET /api/stores/<id>/`), and verification is refused naming any
+that are missing.
+
+A check that has expired blocks verification and is shown to the owner. One
+inside 30 days of expiry is flagged in the app with the days left.
+
+Nothing else gets in: the write paths refuse, and an unverified store is not
+even listed publicly.
+
+### The one document, and when it is deleted
+
+A seller or a rider can upload **one** document (PDF, JPG, PNG or WEBP, up to
+5 MB) with a declared type: police clearance, commercial register, or other. A
+new upload replaces the old one and the old bytes are deleted at that moment.
+
+Where it lives:
+
+- `VERIFICATION_DOCS_ROOT` (`private_verification_docs/` next to the project,
+  git-ignored), **outside the web root and outside `MEDIA_ROOT`**.
+- The storage refuses to build a URL (`PrivateDocumentStorage.url()` raises), so
+  there is no public link anywhere and the API never returns one.
+- The only read path is `GET /api/admin/documents/<id>/file/`, which requires a
+  staff user, streams the bytes through Django and sets `Cache-Control:
+  no-store`.
+
+Seven days after the account was verified, the file is deleted:
+
+```bash
+python manage.py purge_verification_documents          # delete
+python manage.py purge_verification_documents --dry-run # say what would go
+```
+
+The row stays and keeps the metadata: what was checked, the reference, the
+checked date, the expiry, who reviewed it and when. The command is idempotent,
+so running it twice a day is fine.
+
+**Nothing runs this command automatically.** There is no Celery beat in this
+project and no cron entry ships with it. Until it is scheduled, documents stay
+on disk past the seven days:
+
+```
+15 3 * * *  cd /srv/souq && .venv/bin/python manage.py purge_verification_documents
+```
+
+**What this design does NOT protect against:**
+
+- **Backups.** A database dump does not carry the files, but a filesystem or
+  volume backup taken before the purge does. Those copies keep the document
+  until they expire, and nothing here deletes them.
+- **A copy the admin downloads.** The staff download endpoint hands the file to
+  whoever is staff. Once it is on their machine, the deletion is out of reach.
+- **The storage provider.** Whatever retention, replication or versioning the
+  host or the disk does is outside this code.
+- **The user's own copy.** They uploaded it; they still have it.
+- **Logs and browser caches** on the reviewer's side.
+- **Not legal advice.** The policy text is a short draft written for this
+  project. It has not been reviewed by a lawyer, and the data-retention rule
+  above is an engineering decision, not a compliance position.
+
 
 ### Order states
 
@@ -218,6 +308,64 @@ confirms that an order or a store exists.
 
 ---
 
+## Prohibited goods and reports
+
+`ProhibitedCategory` (16 kinds) and `ProhibitedKeyword` (126 terms) are seeded
+by migration `0005` from `market/seed_data.py`. A product is checked on create
+and on edit, and in the Django admin, against its name, its category and its
+description:
+
+- the Arabic is normalised first (hamza forms, taa marbuta, diacritics, tatweel,
+  case), so «اسلحه» and «أسلحة» are the same word;
+- Arabic terms match as substrings, Latin ones on word boundaries, so «رصاص حي»
+  is caught and «قلم رصاص» is not;
+- a match is a `400` with `{"prohibited": ["لا يمكن نشر هذا المنتج: ..."]}`.
+
+The list: weapons, ammunition, drugs, medicines, tobacco and vapes, alcohol,
+explosives, live animals, counterfeit goods, currency and gold trading, adult
+content, stolen goods, hazardous chemicals, human organs, SIM cards and personal
+documents, prescription medical devices.
+
+To change the list, edit `market/seed_data.py` and run
+`python manage.py seed_content` - it upserts, so it also removes keywords you
+dropped.
+
+Anyone logged in can report a store or one product (`Report`: reason, note,
+reporter, target, state). The admin queue is `/api/reports/?state=open` or the
+Reports page in `/admin/`. Actioning a report unpublishes the product or
+suspends the store, and keeps who decided, when and why.
+
+## Policies
+
+`Policy` holds five Arabic pages, seeded by migration `0005` (and refreshed by
+`0008`) from `market/seed_data.py`: buyer terms, seller terms, rider terms, the
+prohibited-items policy and a privacy note. They are served from the API so the
+app can show them, and sellers and riders accept their own terms before the
+platform can verify them.
+
+What the pages say, so you can check them against the law rather than read them:
+
+| Page | Covers |
+|---|---|
+| Buyer terms | who the seller is (name, address, phone, email, commercial register and tax card, shown in the app before contracting); the order and its written confirmation on the order screen; the right to correct or amend an order within **7 working days**; withdrawal within **14 days** of delivery with the refund in **7 days** by the same payment method; defective goods within **30 days** |
+| Seller terms | the same seller details, the review, the 15-minute accept window, the buyer's return and defect rights, the 5 EGP fee |
+| Rider terms | the police clearance, the 30 EGP fee, what gets an account stopped |
+| Prohibited items | all 16 categories by name, and what happens to a store that breaks them: the product is removed, a written warning, suspension and removal for a repeat, a permanent stop plus a report to the authorities for weapons, drugs or organs, and full refunds for the cancelled orders |
+| Privacy note | what is collected, why, how long (orders 5 years, login codes until used, verification papers deleted a week after verification), who sees it (the store the order, the rider the address and phone, the payment provider the payment data), how to delete your data, and how to complain |
+
+**Every page is marked a draft.** `Policy.is_draft` is `true` for all five, the
+API returns it, and the app shows a banner on the list and on every page. The
+text is short and plain on purpose: it is a starting draft written for this
+project, **not legal advice, not reviewed by a lawyer**, and it has to be
+checked against Egyptian consumer-protection, e-commerce and data-protection
+rules before this goes live. Turn `is_draft` off per page once a lawyer signs
+that page off.
+
+Two things the pages promise that the API does not do yet: a return or
+withdrawal request flow (the right is written down; nothing in the app files
+one), and an emailed or texted order confirmation (the confirmation is the
+order screen). Both are listed under "Deliberately left out".
+
 ## Run it
 
 Python 3.10+ (tested on 3.10 with Django 5.2, DRF 3.18, SimpleJWT 5.5).
@@ -369,6 +517,22 @@ Money is returned as a string (`"235.00"`), never as a float.
 | POST | `/api/deliveries/<id>/pickup/` | assigned rider | picked the order up; slices go `with_driver` |
 | GET | `/api/payment-methods/` | public | the methods this server accepts right now |
 | GET | `/api/rider/dashboard/` | rider | wallet, today's deliveries and earnings, live trips, short history |
+| GET | `/api/verification/` | seller, rider | my review state, the reason, the checks with their expiry, what is missing, my document |
+| GET | `/api/verification/document/` | seller, rider | metadata of my one document (never a link) |
+| POST | `/api/verification/document/` | seller, rider | upload or replace it (multipart: `kind`, `file`) |
+| GET | `/api/policies/` | public | the policy pages, without their text |
+| GET | `/api/policies/<slug>/` | public | one page with its Arabic text |
+| GET | `/api/policies/mine/` | logged in | every page, with what I have accepted |
+| POST | `/api/policies/<slug>/accept/` | logged in | accept, recording who and when |
+| POST | `/api/reports/` | logged in | report a store or one product |
+| GET | `/api/reports/?state=` | logged in | my reports; an admin gets the queue |
+| POST | `/api/admin/stores/<id>/verification/` | admin | `{"status": "verified"\|"rejected"\|"pending", "reason": ...}` |
+| GET | `/api/admin/drivers/?status=` | admin | the rider review queue |
+| POST | `/api/admin/drivers/<user id>/verification/` | admin | verify or reject a rider |
+| GET/POST | `/api/admin/checks/` | admin | record a check: kind, reference, checked date, expiry |
+| GET | `/api/admin/documents/?review=` | admin | the document queue, metadata only |
+| GET | `/api/admin/documents/<id>/file/` | admin (staff) | the only way to read a document |
+| POST | `/api/admin/reports/<id>/action/` | admin | `unpublish_product`, `suspend_store` or `dismiss` |
 | GET | `/api/seller/dashboard/` | seller | their store, today's orders, revenue, wallet |
 
 ### A full walk through, with curl
@@ -456,6 +620,12 @@ The seller flow:
   minutes whether or not the store looked.
 - **Products**: list, add, edit the price, switch availability on and off.
 
+The seller and rider side also carry their own review state: the status, the
+reason if it was refused, the checks still missing, the clearance about to
+expire, and the one document they have on file with a button to upload or
+replace it. A buyer can flag a store from its shelf and a product from its row,
+with a reason and a note; both go to the platform's queue.
+
 The rider flow:
 
 - **Rider home**: the wallet balance, today's deliveries and what they earned
@@ -535,12 +705,14 @@ the Django console.
 Verified in the sandbox with Flutter 3.50.3 and Dart 3.14.3:
 
 - `flutter analyze` -> **No issues found!**
-- `flutter test` -> **22 tests, all passed**: cart maths, the 3-store limit,
+- `flutter test` -> **30 tests, all passed**: cart maths, the 3-store limit,
   phone normalisation, role routing (seller -> dashboard, buyer -> cities,
   driver -> rider home), accept and reject through the real endpoints, the rider
-  delivery screen (fee, store, buyer, note; pickup; drop-off), and the two
-  earlier widget tests (no token -> login screen; stored token -> `/me` then the
-  city list).
+  delivery screen (fee, store, buyer, note; pickup; drop-off), the verification
+  card (pending, rejected, an expiring clearance, the upload), the policy list
+  and accepting terms, reporting a product and a store, and the two earlier
+  widget tests (no token -> login screen; stored token -> `/me` then the city
+  list).
 - `flutter build bundle` -> built, `build/flutter_assets` produced.
 
 Not verified: the Android APK, and the app on a real device or emulator. I
@@ -581,6 +753,15 @@ Additive migrations only, no model rewrite.
 - **Ratings affecting anything.** Stored, never averaged, nobody suspended.
 - **Subscription billing.** The model exists with plans and dates; nothing
   charges or expires it.
+- **A scheduled purge.** `purge_verification_documents` exists and is tested,
+  but nothing runs it on a timer in this repo. Until you schedule it, documents
+  stay on disk.
+- **A returns and withdrawal flow.** The buyer terms state the 14-day right and
+  the 30-day defect window, but there is no endpoint or screen to file a return,
+  and no refund-after-delivery path beyond the store rejecting a slice.
+- **An emailed or texted order confirmation.** The confirmation is the order
+  screen; no mail or SMS is sent (no gateway, see above).
+- **Document scanning or OCR.** Nothing reads the uploaded paper; a human does.
 - **Store setup from the app.** A seller gets a store from the admin or the API;
   the app can edit it but not create it.
 - **Deployment.** No Docker, no gunicorn config, no settings split, `DEBUG=True`,
@@ -596,4 +777,7 @@ Additive migrations only, no model rewrite.
 - `market/permissions.py` - the scoping that keeps roles apart.
 - `market/tests/test_ledger.py` - the money, worked out step by step.
 - `market/tests/test_money_safety.py` - the double-pay and lost-update cases.
+- `market/prohibited.py` - the normalisation and the matching.
+- `market/documents.py` - the private storage and the deletion.
+- `market/tests/test_documents.py` - the file is gone, the metadata stays.
 - `market/tests/test_auth.py` - every way a login should be refused.

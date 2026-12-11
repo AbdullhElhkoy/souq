@@ -5,6 +5,8 @@ import '../api/api_client.dart';
 import '../models/models.dart';
 import '../state/session.dart';
 import '../widgets/error_retry.dart';
+import '../widgets/verification_card.dart';
+import 'policies_screen.dart';
 import 'rider_delivery_screen.dart';
 
 /// The rider's landing screen: the trips they are on right now, what they made
@@ -92,6 +94,28 @@ class _RiderHomeScreenState extends State<RiderHomeScreen> {
                       ),
                     ],
                   ),
+                  if (dashboard.verification != null) ...[
+                    const SizedBox(height: 12),
+                    VerificationCard(
+                      verification: dashboard.verification!,
+                      onChanged: _load,
+                    ),
+                    Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: TextButton.icon(
+                        onPressed: () async {
+                          await Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => const PoliciesScreen(audience: 'rider'),
+                            ),
+                          );
+                          await _load();
+                        },
+                        icon: const Icon(Icons.description_outlined),
+                        label: const Text('السياسات والشروط'),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 24),
                   Text(
                     'رحلات شغالة',

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
+import 'package:http_parser/http_parser.dart';
 
 import '../models/models.dart';
 
@@ -412,4 +413,95 @@ class ApiClient {
     ) as Map<String, dynamic>;
     return Store.fromJson(data);
   }
+
+  // -- verification, policies, reports -----------------------------------
+
+  /// My own review state: status, reason, checks, what is missing, expiry.
+  Future<Verification> verification() async {
+    final data = await _send('GET', 'verification/') as Map<String, dynamic>;
+    return Verification.fromJson(data);
+  }
+
+  /// The policy pages, without their text.
+  Future<List<Policy>> policies({String? audience}) async {
+    final data = await _send(
+      'GET',
+      'policies/',
+      query: audience == null ? null : {'audience': audience},
+      auth: false,
+    ) as List<dynamic>;
+    return data
+        .map((item) => Policy.fromJson(item as Map<String, dynamic>))
+        .toList();
+  }
+
+  /// Every policy with what I have already accepted.
+  Future<List<Policy>> myPolicies() async {
+    final data = await _send('GET', 'policies/mine/') as List<dynamic>;
+    return data
+        .map((item) => Policy.fromJson(item as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<Policy> policy(String slug) async {
+    final data =
+        await _send('GET', 'policies/$slug/', auth: false) as Map<String, dynamic>;
+    return Policy.fromJson(data);
+  }
+
+  Future<void> acceptPolicy(String slug) async {
+    await _send('POST', 'policies/$slug/accept/', body: const {});
+  }
+
+  /// Flag a store or one product. The server files it in the admin queue.
+  Future<void> sendReport({
+    int? storeId,
+    int? productId,
+    required String reason,
+    String note = '',
+  }) async {
+    await _send('POST', 'reports/', body: {
+      'store': ?storeId,
+      'product': ?productId,
+      'reason': reason,
+      'note': note,
+    });
+  }
+
+  /// Upload the one verification document. The file is stored privately on the
+  /// server: nothing here ever receives a link to it.
+  Future<VerificationDocument> uploadDocument({
+    required String kind,
+    required List<int> bytes,
+    required String filename,
+    String contentType = 'application/pdf',
+  }) async {
+    Future<http.StreamedResponse> fire() async {
+      final request = http.MultipartRequest('POST', _uri('verification/document/'))
+        ..headers.addAll(_headers(auth: true))
+        ..fields['kind'] = kind
+        ..files.add(http.MultipartFile.fromBytes(
+          'file',
+          bytes,
+          filename: filename,
+          contentType: MediaType.parse(contentType),
+        ));
+      return _client.send(request);
+    }
+
+    var streamed = await fire();
+    if (streamed.statusCode == 401 && _refresh != null) {
+      if (await _refreshAccess()) {
+        streamed = await fire();
+      }
+    }
+    final response = await http.Response.fromStream(streamed);
+    final decoded = _decode(response);
+    if (response.statusCode >= 400) {
+      throw _asException(decoded, response.statusCode);
+    }
+    final document = (decoded as Map<String, dynamic>)['document'];
+    return VerificationDocument.fromJson(document as Map<String, dynamic>);
+  }
+
 }
