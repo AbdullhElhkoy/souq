@@ -103,3 +103,33 @@ def delete_document_file(document, save: bool = True) -> bool:
     if save:
         document.save(update_fields=["file", "purged_at", "updated_at"])
     return removed
+
+
+class RiderPhotoStorage(PrivateDocumentStorage):
+    """The rider's photo: private on disk, served only to the right people."""
+
+    @property
+    def location(self):
+        return os.path.abspath(str(settings.RIDER_PHOTOS_ROOT))
+
+
+rider_photo_storage = RiderPhotoStorage()
+
+
+def rider_photo_path(instance, filename: str) -> str:
+    suffix = Path(filename).suffix.lower()
+    if suffix not in set(ALLOWED_CONTENT_TYPES.values()):
+        suffix = ".jpg"
+    return f"riders/{instance.user_id}/{uuid.uuid4().hex}{suffix}"
+
+
+def validate_rider_photo(file_obj) -> None:
+    content_type = getattr(file_obj, "content_type", "") or ""
+    if not content_type.startswith("image/"):
+        raise ValidationError({"photo": "الصورة لازم تكون صورة (JPG/PNG/WEBP)."})
+    size = getattr(file_obj, "size", 0) or 0
+    limit = getattr(settings, "RIDER_PHOTO_MAX_BYTES", MAX_BYTES)
+    if size <= 0:
+        raise ValidationError({"photo": "الصورة فاضية."})
+    if size > limit:
+        raise ValidationError({"photo": f"حجم الصورة أكبر من {limit // (1024 * 1024)} ميجا."})

@@ -504,4 +504,73 @@ class ApiClient {
     return VerificationDocument.fromJson(document as Map<String, dynamic>);
   }
 
+
+  /// The rider card for one order. The server only answers the people on it,
+  /// and only gives the number while the order is still running.
+  Future<RiderCard?> orderRider(int orderId) async {
+    try {
+      final data = await _send('GET', 'orders/$orderId/rider/');
+      return RiderCard.fromJson(data as Map<String, dynamic>);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  Future<RiderProfile> riderProfile() async {
+    final data = await _send('GET', 'rider/profile/') as Map<String, dynamic>;
+    return RiderProfile.fromJson(data);
+  }
+
+  Future<RiderProfile> updateRiderProfile({
+    String? fullName,
+    String? vehicle,
+    String? vehiclePlate,
+    List<int>? photoBytes,
+    String? photoFilename,
+    String? photoContentType,
+  }) async {
+    Future<http.StreamedResponse> fire() async {
+      final request = http.MultipartRequest('PATCH', _uri('rider/profile/'))
+        ..headers.addAll(_headers(auth: true));
+      if (fullName != null) request.fields['full_name'] = fullName;
+      if (vehicle != null) request.fields['vehicle'] = vehicle;
+      if (vehiclePlate != null) request.fields['vehicle_plate'] = vehiclePlate;
+      if (photoBytes != null && photoFilename != null) {
+        request.files.add(http.MultipartFile.fromBytes(
+          'photo',
+          photoBytes,
+          filename: photoFilename,
+          contentType: MediaType.parse(photoContentType ?? 'image/jpeg'),
+        ));
+      }
+      return _client.send(request);
+    }
+
+    var streamed = await fire();
+    if (streamed.statusCode == 401 && _refresh != null) {
+      if (await _refreshAccess()) {
+        streamed = await fire();
+      }
+    }
+    final response = await http.Response.fromStream(streamed);
+    final decoded = _decode(response);
+    if (response.statusCode >= 400) {
+      throw _asException(decoded, response.statusCode);
+    }
+    return RiderProfile.fromJson(decoded as Map<String, dynamic>);
+  }
+
+  /// The absolute URL of a rider photo, for an authenticated Image.network.
+  String photoUrl(String path) {
+    final root = baseUrl.endsWith('/')
+        ? baseUrl.substring(0, baseUrl.length - 1)
+        : baseUrl;
+    // the API hands back "/api/riders/3/photo/"; the base already ends in /api
+    return '$root${path.startsWith('/api') ? path.substring(4) : path}';
+  }
+
+  Map<String, String> authHeaders() => _headers(auth: true);
+
 }
+

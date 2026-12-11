@@ -51,13 +51,14 @@ lib/src/state/session.dart    tokens in SharedPreferences, /me on start
 lib/src/state/cart.dart       cart rules: 3 stores max, goods + 5 + 30
 lib/src/screens/              login, cities, stores, store, cart, checkout, order,
                               seller_home, seller_orders, seller_products,
-                              rider_home, rider_delivery, policies
+                              rider_home, rider_delivery, rider_profile, policies
 lib/src/widgets/              status chip, error retry, verification card,
-                              report dialog
+                              report dialog, rider card
 lib/src/widgets/countdown.dart  the accept-deadline countdown
-test/                         30 tests: cart, phone, role routing, accept/reject,
+test/                         33 tests: cart, phone, role routing, accept/reject,
                               rider routing, rider pickup and drop-off, the
-                              verification card, policies, reports
+                              verification card, policies, reports, the rider
+                              card on an order
 ```
 
 ## What is not in it yet

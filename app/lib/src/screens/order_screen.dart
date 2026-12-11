@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 
 import '../api/api_client.dart';
 import '../models/models.dart';
+import '../widgets/rider_card.dart';
 import '../widgets/status_chip.dart';
 
 /// The order, with each store's slice and its state. Refreshes itself every
@@ -22,6 +23,7 @@ class OrderScreen extends StatefulWidget {
 
 class _OrderScreenState extends State<OrderScreen> {
   Order? _order;
+  RiderCard? _rider;
   String? _error;
   Timer? _timer;
 
@@ -43,11 +45,16 @@ class _OrderScreenState extends State<OrderScreen> {
   }
 
   Future<void> _refresh({bool quiet = false}) async {
+    final api = context.read<ApiClient>();
     try {
-      final order = await context.read<ApiClient>().order(widget.orderId);
+      final order = await api.order(widget.orderId);
+      // the rider card: the server answers the people on the order, and stops
+      // sharing the number once it is delivered
+      final rider = await api.orderRider(widget.orderId);
       if (!mounted) return;
       setState(() {
         _order = order;
+        _rider = rider;
         _error = null;
       });
     } on ApiException catch (e) {
@@ -93,6 +100,10 @@ class _OrderScreenState extends State<OrderScreen> {
                       StatusChip(status: order.status),
                     ],
                   ),
+                  if (_rider != null) ...[
+                    const SizedBox(height: 12),
+                    RiderCardView(rider: _rider!),
+                  ],
                   const SizedBox(height: 16),
                   for (final sub in order.subOrders) _SubOrderCard(sub: sub),
                   const SizedBox(height: 8),

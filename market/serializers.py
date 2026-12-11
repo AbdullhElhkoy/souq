@@ -357,6 +357,7 @@ class OrderSerializer(serializers.ModelSerializer):
     payments = PaymentSerializer(many=True, read_only=True)
     delivery = serializers.SerializerMethodField()
     split = serializers.SerializerMethodField()
+    rider = serializers.SerializerMethodField()
     net_total = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
 
     class Meta:
@@ -384,8 +385,23 @@ class OrderSerializer(serializers.ModelSerializer):
             "payments",
             "delivery",
             "split",
+            "rider",
         ]
         read_only_fields = fields
+
+    def get_rider(self, obj):
+        """Only on the order itself, and only for the people on it.
+
+        List views do not pass `include_rider`, so a list never carries a
+        rider's number.
+        """
+        if not self.context.get("include_rider"):
+            return None
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user is None:
+            return None
+        return services.rider_card_for(user, obj)
 
     def get_delivery(self, obj):
         delivery = getattr(obj, "delivery", None)
@@ -690,3 +706,37 @@ class VerificationDocumentSerializer(serializers.ModelSerializer):
 class VerificationDocumentUploadSerializer(serializers.Serializer):
     kind = serializers.ChoiceField(choices=VerificationDocument.Kind.choices)
     file = serializers.FileField()
+
+
+class RiderProfileSerializer(serializers.ModelSerializer):
+    full_name = serializers.CharField(source="user.full_name", read_only=True)
+    phone = serializers.CharField(source="user.phone", read_only=True)
+    missing = serializers.ListField(source="missing_profile_fields", read_only=True)
+    photo_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DriverProfile
+        fields = [
+            "id",
+            "full_name",
+            "phone",
+            "vehicle",
+            "vehicle_plate",
+            "photo_url",
+            "verification_status",
+            "verification_reason",
+            "verified_at",
+            "missing",
+        ]
+        read_only_fields = fields
+
+    def get_photo_url(self, obj):
+        # a path on this API, never a public file URL
+        return f"/api/riders/{obj.user_id}/photo/" if obj.photo else None
+
+
+class RiderProfileUpdateSerializer(serializers.Serializer):
+    full_name = serializers.CharField(required=False, allow_blank=True, max_length=120)
+    vehicle = serializers.CharField(required=False, allow_blank=True, max_length=60)
+    vehicle_plate = serializers.CharField(required=False, allow_blank=True, max_length=30)
+    photo = serializers.FileField(required=False)

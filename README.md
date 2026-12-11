@@ -34,7 +34,7 @@ market/prohibited.py       the prohibited list matcher (Arabic normalisation)
 market/documents.py        private storage for verification documents
 market/content.py          seed_content: upserts the lists and the policies
 market/seed_data.py        the 16 prohibited categories and the 5 policy pages
-market/tests/              196 tests
+market/tests/              216 tests
 market/management/commands/ seed_demo, expire_suborders, purge_otps
 
 app/                       Flutter app: buyer, seller, rider (see below)
@@ -77,6 +77,28 @@ inside 30 days of expiry is flagged in the app with the days left.
 
 Nothing else gets in: the write paths refuse, and an unverified store is not
 even listed publicly.
+
+### Who is bringing the order
+
+Once a rider is assigned, the buyer and the seller both see a rider card on that
+order: photo, name, vehicle and plate, and a number to call. It comes from
+`GET /api/orders/<id>/rider/` (or the `rider` field on `GET /api/orders/<id>/`),
+and only for the people on that order.
+
+**The phone number is shared only while the order is running.** It is returned
+for `new` to `with_driver`; once the order is delivered, closed or cancelled the
+card keeps the name, vehicle and plate and drops the number. It is never in a
+list endpoint: `GET /api/orders/` returns `rider: null`, and the app fetches the
+card for the one order it is showing.
+
+The photo is stored in `RIDER_PHOTOS_ROOT` (`private_rider_photos/`,
+git-ignored), which is private like the documents directory: no public URL, and
+only the rider, the platform, or somebody on an order that rider is delivering
+can fetch it. A stranger and another rider get a 404.
+
+A rider fills their own profile (name, vehicle, plate, photo) at
+`PATCH /api/rider/profile/`, and an incomplete profile **blocks verification**
+with the missing fields named.
 
 ### The one document, and when it is deleted
 
@@ -533,6 +555,9 @@ Money is returned as a string (`"235.00"`), never as a float.
 | GET | `/api/admin/documents/?review=` | admin | the document queue, metadata only |
 | GET | `/api/admin/documents/<id>/file/` | admin (staff) | the only way to read a document |
 | POST | `/api/admin/reports/<id>/action/` | admin | `unpublish_product`, `suspend_store` or `dismiss` |
+| GET/PATCH | `/api/rider/profile/` | rider | own name, vehicle, plate, photo; `missing` says what is left |
+| GET | `/api/riders/<user id>/photo/` | rider, admin, or someone on their order | the photo, streamed; never a public file |
+| GET | `/api/orders/<id>/rider/` | the order's participants | the rider card for this order; the number only while it is live |
 | GET | `/api/seller/dashboard/` | seller | their store, today's orders, revenue, wallet |
 
 ### A full walk through, with curl
@@ -620,6 +645,10 @@ The seller flow:
   minutes whether or not the store looked.
 - **Products**: list, add, edit the price, switch availability on and off.
 
+The buyer's order screen and the seller's orders screen both show the rider
+card once a rider is assigned: photo, name, vehicle and plate, and a call
+button while the trip is live.
+
 The seller and rider side also carry their own review state: the status, the
 reason if it was refused, the checks still missing, the clearance about to
 expire, and the one document they have on file with a button to upload or
@@ -705,13 +734,13 @@ the Django console.
 Verified in the sandbox with Flutter 3.50.3 and Dart 3.14.3:
 
 - `flutter analyze` -> **No issues found!**
-- `flutter test` -> **30 tests, all passed**: cart maths, the 3-store limit,
+- `flutter test` -> **33 tests, all passed**: cart maths, the 3-store limit,
   phone normalisation, role routing (seller -> dashboard, buyer -> cities,
   driver -> rider home), accept and reject through the real endpoints, the rider
   delivery screen (fee, store, buyer, note; pickup; drop-off), the verification
   card (pending, rejected, an expiring clearance, the upload), the policy list
-  and accepting terms, reporting a product and a store, and the two earlier
-  widget tests (no token -> login screen; stored token -> `/me` then the city
+  and accepting terms, reporting a product and a store, the rider card on a live
+  order and after delivery, and the two earlier widget tests (no token -> login screen; stored token -> `/me` then the city
   list).
 - `flutter build bundle` -> built, `build/flutter_assets` produced.
 
@@ -756,6 +785,9 @@ Additive migrations only, no model rewrite.
 - **A scheduled purge.** `purge_verification_documents` exists and is tested,
   but nothing runs it on a timer in this repo. Until you schedule it, documents
   stay on disk.
+- **A rider photo purge.** The verification documents are deleted a week after
+  verification; the rider's profile photo is kept while the account exists, so a
+  buyer can recognise who is at the door. Deleting the account deletes it.
 - **A returns and withdrawal flow.** The buyer terms state the 14-day right and
   the 30-day defect window, but there is no endpoint or screen to file a return,
   and no refund-after-delivery path beyond the store rejecting a slice.

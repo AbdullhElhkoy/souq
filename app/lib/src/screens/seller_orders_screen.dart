@@ -8,6 +8,7 @@ import '../models/models.dart';
 import '../widgets/countdown.dart';
 import '../widgets/error_retry.dart';
 import '../widgets/status_chip.dart';
+import '../widgets/rider_card.dart';
 
 /// The store's own slices of buyers' orders, with accept and reject.
 class SellerOrdersScreen extends StatefulWidget {
@@ -19,6 +20,7 @@ class SellerOrdersScreen extends StatefulWidget {
 
 class _SellerOrdersScreenState extends State<SellerOrdersScreen> {
   List<SubOrder>? _orders;
+  final Map<int, RiderCard> _riders = {};
   String? _error;
   int? _working;
   Timer? _poll;
@@ -40,8 +42,16 @@ class _SellerOrdersScreenState extends State<SellerOrdersScreen> {
   }
 
   Future<void> _load({bool quiet = false}) async {
+    final api = context.read<ApiClient>();
     try {
-      final orders = await context.read<ApiClient>().subOrders();
+      final orders = await api.subOrders();
+      // the rider card for the slices that are on their way
+      final live = orders.where((sub) => sub.status == 'with_driver').toList();
+      for (final sub in live) {
+        if (_riders.containsKey(sub.orderId)) continue;
+        final rider = await api.orderRider(sub.orderId);
+        if (rider != null) _riders[sub.orderId] = rider;
+      }
       if (!mounted) return;
       setState(() {
         _orders = orders;
@@ -151,6 +161,7 @@ class _SellerOrdersScreenState extends State<SellerOrdersScreen> {
                     itemBuilder: (context, index) {
                       final sub = orders[index];
                       return _OrderCard(
+                        rider: _riders[sub.orderId],
                         sub: sub,
                         busy: _working == sub.id,
                         onAccept: () => _accept(sub),
@@ -169,9 +180,11 @@ class _OrderCard extends StatelessWidget {
     required this.busy,
     required this.onAccept,
     required this.onReject,
+    this.rider,
   });
 
   final SubOrder sub;
+  final RiderCard? rider;
   final bool busy;
   final VoidCallback onAccept;
   final VoidCallback onReject;
@@ -220,6 +233,10 @@ class _OrderCard extends StatelessWidget {
                   ],
                 ),
               ),
+            if (rider != null) ...[
+              const SizedBox(height: 8),
+              RiderCardView(rider: rider!),
+            ],
             if (sub.orderNotes.isNotEmpty)
               Container(
                 margin: const EdgeInsets.only(top: 8),

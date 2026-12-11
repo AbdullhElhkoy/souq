@@ -69,6 +69,8 @@ from .serializers import (
     ReportCreateSerializer,
     ReportSerializer,
     RiderDeliverySerializer,
+    RiderProfileSerializer,
+    RiderProfileUpdateSerializer,
     StoreSerializer,
     SubOrderAdvanceSerializer,
     SubOrderSerializer,
@@ -286,7 +288,11 @@ class OrderDetailView(APIView):
 
     def get(self, request, pk):
         order = get_object_or_404(visible_orders(request.user), pk=pk)
-        return Response(OrderSerializer(order, context={"request": request}).data)
+        return Response(
+            OrderSerializer(
+                order, context={"request": request, "include_rider": True}
+            ).data
+        )
 
 
 class OrderPayView(APIView):
@@ -965,3 +971,85 @@ class AdminDocumentDownloadView(APIView):
         )
         response["Cache-Control"] = "no-store"
         return response
+
+
+# ---------------------------------------------------------------------------
+# The rider's own profile, and the card the buyer and seller see
+# ---------------------------------------------------------------------------
+
+
+class RiderProfileView(APIView):
+    """GET /api/rider/profile/  |  PATCH it (multipart for the photo).
+
+    A rider fills their own name, vehicle, plate and photo. Until they do, the
+    platform cannot verify them, and `missing` says what is left.
+    """
+
+    permission_classes = [IsDriverOrAdmin]
+
+    def get(self, request):
+        profile = services.driver_profile_for(request.user)
+        if profile is None:
+            raise PermissionDenied("Only a rider has a rider profile.")
+        return Response(RiderProfileSerializer(profile).data)
+
+    def patch(self, request):
+        if request.user.role != User.Role.DRIVER and not is_admin(request.user):
+            raise PermissionDenied("Only a rider edits a rider profile.")
+        serializer = RiderProfileUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        profile = run(
+            services.save_driver_profile,
+            request.user,
+            serializer.validated_data,
+            serializer.validated_data.get("photo"),
+        )
+        return Response(RiderProfileSerializer(profile).data)
+
+
+class RiderPhotoView(APIView):
+    """GET /api/riders/<user id>/photo/ - the rider's photo, to the right people.
+
+    Only the rider themselves, the platform, or somebody on an order that rider
+    is delivering. Nobody else, and never a public file path.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        user = get_object_or_404(User, pk=pk, role=User.Role.DRIVER)
+        profile = services.driver_profile_for(user, create=False)
+        if profile is None or not profile.photo:
+            raise Http404("No photo here.")
+
+        allowed = request.user.id == user.id or is_admin(request.user)
+        if not allowed:
+            orders = Order.objects.filter(delivery__driver=user)
+            allowed = any(
+                services.can_see_order(request.user, order) for order in orders[:50]
+            )
+        if not allowed:
+            raise Http404("No photo here.")
+
+        return FileResponse(
+            profile.photo.open("rb"),
+            content_type="image/jpeg",
+            filename="rider.jpg",
+        )
+
+
+class OrderRiderView(APIView):
+    """GET /api/orders/<id>/rider/ - the rider card for this one order.
+
+    Participants only, and the phone number only while the order is live. This
+    is the endpoint the seller's order screen and the buyer's order screen use.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        order = get_object_or_404(visible_orders(request.user), pk=pk)
+        card = services.rider_card_for(request.user, order)
+        if card is None:
+            raise Http404("No rider on this order yet.")
+        return Response(card)

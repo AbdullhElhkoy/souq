@@ -8,6 +8,7 @@ import '../widgets/error_retry.dart';
 import '../widgets/verification_card.dart';
 import 'policies_screen.dart';
 import 'rider_delivery_screen.dart';
+import 'rider_profile_screen.dart';
 
 /// The rider's landing screen: the trips they are on right now, what they made
 /// today, and the trips they finished.
@@ -100,20 +101,33 @@ class _RiderHomeScreenState extends State<RiderHomeScreen> {
                       verification: dashboard.verification!,
                       onChanged: _load,
                     ),
-                    Align(
-                      alignment: AlignmentDirectional.centerStart,
-                      child: TextButton.icon(
-                        onPressed: () async {
-                          await Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                              builder: (_) => const PoliciesScreen(audience: 'rider'),
-                            ),
-                          );
-                          await _load();
-                        },
-                        icon: const Icon(Icons.description_outlined),
-                        label: const Text('السياسات والشروط'),
-                      ),
+                    Wrap(
+                      children: [
+                        TextButton.icon(
+                          onPressed: () async {
+                            await Navigator.of(context).push(
+                              MaterialPageRoute<void>(
+                                builder: (_) => const PoliciesScreen(audience: 'rider'),
+                              ),
+                            );
+                            await _load();
+                          },
+                          icon: const Icon(Icons.description_outlined),
+                          label: const Text('السياسات والشروط'),
+                        ),
+                        TextButton.icon(
+                          onPressed: () async {
+                            await Navigator.of(context).push(
+                              MaterialPageRoute<void>(
+                                builder: (_) => const RiderProfileScreen(),
+                              ),
+                            );
+                            await _load();
+                          },
+                          icon: const Icon(Icons.badge_outlined),
+                          label: const Text('بياناتك'),
+                        ),
+                      ],
                     ),
                   ],
                   const SizedBox(height: 24),

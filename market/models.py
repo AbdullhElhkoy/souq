@@ -21,7 +21,12 @@ from django.db import models, transaction as db_transaction
 from django.db.models import F
 from django.utils import timezone
 
-from .documents import document_upload_path, private_document_storage
+from .documents import (
+    document_upload_path,
+    private_document_storage,
+    rider_photo_path,
+    rider_photo_storage,
+)
 
 #: how many days before a verification check expires we warn the seller/rider
 VERIFICATION_EXPIRY_WARNING_DAYS = 30
@@ -200,6 +205,11 @@ class DriverProfile(TimeStampedModel):
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="driver_profile"
     )
     vehicle = models.CharField(max_length=60, blank=True, help_text="motorcycle, car, bicycle...")
+    vehicle_plate = models.CharField(max_length=30, blank=True)
+    #: private on disk; shown to the buyer and the seller of a live order
+    photo = models.FileField(
+        upload_to=rider_photo_path, storage=rider_photo_storage, max_length=255, blank=True
+    )
     verification_status = models.CharField(
         max_length=10, choices=VerificationStatus.choices, default=VerificationStatus.PENDING
     )
@@ -226,6 +236,20 @@ class DriverProfile(TimeStampedModel):
     @property
     def is_verified(self) -> bool:
         return self.verification_status == VerificationStatus.VERIFIED
+
+    @property
+    def missing_profile_fields(self) -> list:
+        """What a rider still has to fill in before the platform can verify them."""
+        missing = []
+        if not (self.user.full_name or "").strip():
+            missing.append("full_name")
+        if not (self.vehicle or "").strip():
+            missing.append("vehicle")
+        if not (self.vehicle_plate or "").strip():
+            missing.append("vehicle_plate")
+        if not self.photo:
+            missing.append("photo")
+        return missing
 
 
 class VerificationDocument(TimeStampedModel):
@@ -657,6 +681,17 @@ class Delivery(TimeStampedModel):
 
     def __str__(self):
         return f"Delivery for order #{self.order_id} ({self.get_status_display()})"
+
+    @property
+    def is_live(self) -> bool:
+        """Still running: the rider's number is shared while it is."""
+        if self.status in (self.Status.DELIVERED, self.Status.CANCELLED):
+            return False
+        return self.order.status not in (
+            Order.Status.DELIVERED,
+            Order.Status.CLOSED_AFTER_RATING,
+            Order.Status.CANCELLED,
+        )
 
 
 # ---------------------------------------------------------------------------

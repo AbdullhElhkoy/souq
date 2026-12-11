@@ -910,11 +910,13 @@ def set_driver_verification(user: User, status: str, reason: str = "", by: User 
     if user.role != User.Role.DRIVER:
         raise ValidationError({"driver": "That user is not a driver."})
     status = VerificationStatus(status)
+    profile = driver_profile_for(user)
     if status == VerificationStatus.VERIFIED:
         require_policy_acceptance(user, Policy.Audience.RIDER)
         require_checks(driver=user)
+        require_driver_profile(profile)
 
-    profile = driver_profile_for(user)
+    profile = profile or driver_profile_for(user)
     profile.verification_status = status
     profile.verification_reason = (reason or "").strip()
     if status == VerificationStatus.VERIFIED:
@@ -1168,3 +1170,86 @@ def purge_verification_documents(now=None) -> dict:
         except OSError as exc:  # storage trouble: leave the row for the next run
             failed.append(f"{document.pk}: {exc}")
     return {"deleted": deleted, "kept": kept, "failed": failed}
+
+
+def require_driver_profile(profile: DriverProfile) -> None:
+    """A rider fills their own name, vehicle, plate and photo before review."""
+    missing = profile.missing_profile_fields
+    if missing:
+        labels = {
+            "full_name": "الاسم بالكامل",
+            "vehicle": "نوع المركبة",
+            "vehicle_plate": "رقم اللوحة",
+            "photo": "صورة شخصية",
+        }
+        raise ValidationError(
+            {"profile": "ناقص قبل التفعيل: " + "، ".join(labels[m] for m in missing)}
+        )
+
+
+def save_driver_profile(user: User, data: dict, photo=None) -> DriverProfile:
+    """The rider edits their own card: name, vehicle, plate, photo."""
+    from .documents import validate_rider_photo
+
+    if user.role != User.Role.DRIVER:
+        raise ValidationError({"profile": "Only a rider has a rider profile."})
+    profile = driver_profile_for(user)
+
+    full_name = (data.get("full_name") or "").strip()
+    if full_name:
+        user.full_name = full_name
+        user.save(update_fields=["full_name"])
+
+    for field in ("vehicle", "vehicle_plate"):
+        if field in data and data[field] is not None:
+            setattr(profile, field, (data[field] or "").strip())
+
+    if photo is not None:
+        validate_rider_photo(photo)
+        if profile.photo:
+            try:
+                profile.photo.delete(save=False)
+            except FileNotFoundError:
+                pass
+        profile.photo = photo
+
+    profile.save()
+    return profile
+
+
+def rider_card_for(user: User, order: Order) -> dict | None:
+    """The rider's card on one order, for the people on that order only.
+
+    The phone number is shared only while the order is live: once it is
+    delivered or closed the card keeps the name, vehicle and plate and drops
+    the number.
+    """
+    delivery = getattr(order, "delivery", None)
+    if delivery is None or delivery.driver_id is None:
+        return None
+    if not can_see_order(user, order):
+        return None
+
+    rider = delivery.driver
+    profile = driver_profile_for(rider, create=False)
+    live = delivery.is_live
+    return {
+        "id": rider.id,
+        "name": rider.full_name or "",
+        "vehicle": (profile.vehicle if profile else "") or "",
+        "vehicle_plate": (profile.vehicle_plate if profile else "") or "",
+        "photo_url": f"/api/riders/{rider.id}/photo/" if (profile and profile.photo) else None,
+        "phone": rider.phone if live else None,
+        "is_live": live,
+        "delivery_id": delivery.id,
+        "delivery_status": delivery.status,
+    }
+
+
+def can_see_order(user: User, order: Order) -> bool:
+    """Buyer, the order's stores' owners, its rider, or the platform."""
+    from .permissions import is_admin, order_participant_ids
+
+    if user is None or not getattr(user, "is_authenticated", False):
+        return False
+    return is_admin(user) or user.id in order_participant_ids(order)

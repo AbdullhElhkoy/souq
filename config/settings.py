@@ -148,6 +148,10 @@ ALLOW_CASH_ON_DELIVERY = False
 VERIFICATION_DOCS_ROOT = BASE_DIR / "private_verification_docs"
 VERIFICATION_DOCUMENT_MAX_BYTES = 5 * 1024 * 1024
 VERIFICATION_DOCUMENT_RETENTION_DAYS = 7
+# Rider photos are private too: shown to the buyer and the seller of a live
+# order through an authenticated endpoint, never as a public URL.
+RIDER_PHOTOS_ROOT = BASE_DIR / "private_rider_photos"
+RIDER_PHOTO_MAX_BYTES = 3 * 1024 * 1024
 
 LOGGING = {
     "version": 1,

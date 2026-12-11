@@ -59,6 +59,8 @@ urlpatterns = [
     ),
     # rider
     path("rider/dashboard/", views.RiderDashboardView.as_view(), name="rider-dashboard"),
+    path("rider/profile/", views.RiderProfileView.as_view(), name="rider-profile"),
+    path("riders/<int:pk>/photo/", views.RiderPhotoView.as_view(), name="rider-photo"),
     # seller
     path("seller/dashboard/", views.SellerDashboardView.as_view(), name="seller-dashboard"),
     # orders
@@ -66,6 +68,7 @@ urlpatterns = [
     path("orders/<int:pk>/", views.OrderDetailView.as_view(), name="order-detail"),
     path("orders/<int:pk>/pay/", views.OrderPayView.as_view(), name="order-pay"),
     path("orders/<int:pk>/split/", views.OrderSplitView.as_view(), name="order-split"),
+    path("orders/<int:pk>/rider/", views.OrderRiderView.as_view(), name="order-rider"),
     path(
         "orders/<int:pk>/assign-driver/",
         views.OrderAssignDriverView.as_view(),

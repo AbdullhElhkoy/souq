@@ -130,6 +130,7 @@ class SubOrder {
     required this.storeName,
     required this.status,
     required this.goodsTotal,
+    this.orderId = 0,
     this.refundedAmount = 0,
     this.rejectionReason = '',
     this.items = const [],
@@ -143,6 +144,7 @@ class SubOrder {
   final String storeName;
   final String status;
   final double goodsTotal;
+  final int orderId;
   final double refundedAmount;
   final String rejectionReason;
   final List<OrderItem> items;
@@ -607,4 +609,71 @@ class ReportReason {
     ReportReason('expired', 'منتهي الصلاحية أو غير آمن'),
     ReportReason('other', 'حاجة تانية'),
   ];
+}
+
+/// Who is bringing the order. The number only comes from the API while the
+/// order is live; after delivery the card keeps the name and the plate.
+class RiderCard {
+  const RiderCard({
+    required this.id,
+    required this.name,
+    required this.vehicle,
+    required this.vehiclePlate,
+    required this.isLive,
+    this.photoUrl,
+    this.phone,
+  });
+
+  final int id;
+  final String name;
+  final String vehicle;
+  final String vehiclePlate;
+  final bool isLive;
+  final String? photoUrl;
+  final String? phone;
+
+  bool get canCall => phone != null && phone!.isNotEmpty;
+
+  factory RiderCard.fromJson(Map<String, dynamic> json) => RiderCard(
+        id: json['id'] as int? ?? 0,
+        name: json['name'] as String? ?? '',
+        vehicle: json['vehicle'] as String? ?? '',
+        vehiclePlate: json['vehicle_plate'] as String? ?? '',
+        isLive: json['is_live'] as bool? ?? false,
+        photoUrl: json['photo_url'] as String?,
+        phone: json['phone'] as String?,
+      );
+}
+
+/// The rider's own profile, with what is still missing before review.
+class RiderProfile {
+  const RiderProfile({
+    required this.fullName,
+    required this.phone,
+    required this.vehicle,
+    required this.vehiclePlate,
+    required this.status,
+    required this.missing,
+    this.photoUrl,
+  });
+
+  final String fullName;
+  final String phone;
+  final String vehicle;
+  final String vehiclePlate;
+  final String status;
+  final List<String> missing;
+  final String? photoUrl;
+
+  factory RiderProfile.fromJson(Map<String, dynamic> json) => RiderProfile(
+        fullName: json['full_name'] as String? ?? '',
+        phone: json['phone'] as String? ?? '',
+        vehicle: json['vehicle'] as String? ?? '',
+        vehiclePlate: json['vehicle_plate'] as String? ?? '',
+        status: json['verification_status'] as String? ?? 'pending',
+        missing: (json['missing'] as List<dynamic>? ?? const [])
+            .map((e) => '$e')
+            .toList(),
+        photoUrl: json['photo_url'] as String?,
+      );
 }

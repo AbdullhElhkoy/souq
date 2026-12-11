@@ -28,6 +28,8 @@ def make_city(slug="shebin", name="Shebin El Kom"):
 
 def make_user(phone, role, name="", city=None, verified=None):
     """A user. A driver gets a profile; `verified` decides whether they may work."""
+    if role == User.Role.DRIVER and not name:
+        name = "Rider"
     user = User.objects.create_user(phone=phone, role=role, full_name=name, city=city)
     if role == User.Role.DRIVER:
         make_driver_profile(user, verified=True if verified is None else verified)
@@ -36,6 +38,10 @@ def make_user(phone, role, name="", city=None, verified=None):
 
 def make_driver_profile(user, verified=True, reason="", clearance_expires=None):
     profile, _ = DriverProfile.objects.get_or_create(user=user)
+    # a rider card the buyer and the seller can see
+    profile.vehicle = profile.vehicle or "موتوسيكل"
+    profile.vehicle_plate = profile.vehicle_plate or "س ص ع 1234"
+    profile.photo = profile.photo or "riders/fixture/photo.jpg"
     if verified:
         profile.verification_status = VerificationStatus.VERIFIED
         profile.verified_at = timezone.now()
