@@ -7,6 +7,9 @@ Read the README before running this anywhere real.
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+import os
+
+from celery.schedules import crontab
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -94,6 +97,12 @@ RIDER_OFFER_RETRY_SECONDS = 300         # pause before asking the same riders ag
 #: what an unrated rider is treated as while ranking (so a new rider is not last)
 DEFAULT_RIDER_RATING = Decimal("4.00")
 
+# --- Payouts ---
+# The weekly job only *prepares* the payout list: a wallet under this amount
+# waits for the next week instead of generating a transfer worth less than the
+# effort of making it. Paying is still a human step (see README).
+SETTLEMENT_MINIMUM_EGP = Decimal("50.00")
+
 # The platform's own account. All buyer money lands here first and is split internally.
 PLATFORM_PHONE = "+201000000000"
 PLATFORM_DISPLAY_NAME = "سوق"
@@ -175,6 +184,54 @@ VERIFICATION_DOCUMENT_RETENTION_DAYS = 7
 # order through an authenticated endpoint, never as a public URL.
 RIDER_PHOTOS_ROOT = BASE_DIR / "private_rider_photos"
 RIDER_PHOTO_MAX_BYTES = 3 * 1024 * 1024
+
+# --- Background jobs (Celery + Redis) ---
+# The worker runs the jobs, beat decides when. Both read this file, so the
+# schedule lives with the rest of the business rules and not in a crontab
+# somebody has to remember on the server.
+#
+#   celery -A config worker -l info
+#   celery -A config beat -l info
+#
+# Redis is the broker and the result store; nothing else is needed. Point these
+# at a real Redis with the environment when it is not on localhost.
+CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://127.0.0.1:6379/0")
+CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", CELERY_BROKER_URL)
+CELERY_TIMEZONE = TIME_ZONE
+CELERY_TASK_TIME_LIMIT = 60 * 5
+CELERY_TASK_SOFT_TIME_LIMIT = 60 * 4
+CELERY_TASK_TRACK_STARTED = True
+CELERY_TASK_DEFAULT_QUEUE = "souq"
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+#: tests and one-off runs can set CELERY_TASK_ALWAYS_EAGER=1 to run in-process
+CELERY_TASK_ALWAYS_EAGER = os.environ.get("CELERY_TASK_ALWAYS_EAGER", "") == "1"
+CELERY_TASK_EAGER_PROPAGATES = True
+
+CELERY_BEAT_SCHEDULE = {
+    # an offer only lives two minutes, so this is the heartbeat of dispatch
+    "dispatch-riders": {
+        "task": "market.dispatch_riders",
+        "schedule": 60.0,
+    },
+    # a store has 15 minutes to accept; this refunds the slices that did not
+    "expire-sub-orders": {
+        "task": "market.expire_sub_orders",
+        "schedule": 60.0,
+    },
+    "purge-otps": {
+        "task": "market.purge_otps",
+        "schedule": crontab(hour=3, minute=15),
+    },
+    "purge-verification-documents": {
+        "task": "market.purge_verification_documents",
+        "schedule": crontab(hour=3, minute=30),
+    },
+    # the weekly payout list, Friday morning before the weekend
+    "prepare-settlements": {
+        "task": "market.prepare_settlements",
+        "schedule": crontab(day_of_week=5, hour=2, minute=0),
+    },
+}
 
 LOGGING = {
     "version": 1,

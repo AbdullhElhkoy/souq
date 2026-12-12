@@ -1097,6 +1097,38 @@ def release_rider_earning(delivery: Delivery):
         )
 
 
+def prepare_settlements(minimum=None, now=None) -> dict:
+    """Open a pending settlement for every wallet that is owed money.
+
+    Nothing is paid here. A pending settlement is the payout list a human works
+    through, or a later bank integration pays; `settle_wallet` is what marks one
+    paid, and that is the call which moves the money. Marking a settlement paid
+    without moving anything would make the ledger say something untrue.
+    """
+    now = now or timezone.now()
+    minimum = money(Decimal(minimum if minimum is not None else settings.SETTLEMENT_MINIMUM_EGP))
+    platform_id = platform_user().id
+    opened, total = 0, ZERO
+    for wallet in Wallet.objects.select_related("user").filter(balance__gte=minimum):
+        if wallet.user_id == platform_id:
+            continue
+        if Settlement.objects.filter(
+            payee=wallet.user, status=Settlement.Status.PENDING
+        ).exists():
+            continue
+        amount = money(wallet.balance)
+        Settlement.objects.create(
+            payee=wallet.user,
+            amount=amount,
+            status=Settlement.Status.PENDING,
+            period_end=now,
+            reference=f"weekly:{now.date().isoformat()}",
+        )
+        opened += 1
+        total += amount
+    return {"opened": opened, "total": money_str(total)}
+
+
 def settle_wallet(user: User, note=""):
     """Pay a store or rider out: clear the wallet into a Settlement."""
     wallet = wallet_for(user)

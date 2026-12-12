@@ -34,8 +34,9 @@ market/prohibited.py       the prohibited list matcher (Arabic normalisation)
 market/documents.py        private storage for verification documents
 market/content.py          seed_content: upserts the lists and the policies
 market/seed_data.py        the 16 prohibited categories and the 5 policy pages
-market/tests/              266 tests
+market/tests/              275 tests
 market/management/commands/ seed_demo, expire_suborders, purge_otps, dispatch_riders
+market/tasks.py             the Celery jobs; config/celery.py wires the app
 
 app/                       Flutter app: buyer, seller, rider (see below)
 ```
@@ -592,13 +593,15 @@ In a browser, the browsable API also accepts a session login at
 python manage.py test
 ```
 
-266 tests: the cart total and the 3-store limit, the full state machine, the
+275 tests: the cart total and the 3-store limit, the full state machine, the
 split into each wallet, partial refunds, store timeouts, the rider dispatch
 (ranking, one offer at a time, decline, timeout, the new round when everyone
 says no, per-store pickup, handover and the ledger around it), the API
 endpoints, and the auth layer (happy path, wrong code, expired code, attempt
 limit, resend cooldown, hourly cap, replay, hashing, token refresh, and every
-role boundary).
+role boundary), and the background jobs (every scheduled job is a registered
+task, the dispatch and expiry ticks, the OTP purge, and the payout list that
+prepares settlements without moving money).
 
 The app has its own suite:
 
@@ -606,14 +609,47 @@ The app has its own suite:
 cd app && flutter test
 ```
 
-### Housekeeping commands
+### Background jobs (Celery + Redis)
+
+The jobs that keep the marketplace moving run on Celery, and Celery beat decides
+when. Redis is the broker and the result store; nothing else is needed.
 
 ```bash
-python manage.py expire_suborders    # refund slices whose store never answered
-python manage.py purge_otps --days 1 # delete old login codes
+# one worker (run as many as you like)
+celery -A config worker -l info
+
+# and the scheduler, in its own process, next to it
+celery -A config beat -l info
 ```
 
-Point cron or Task Scheduler at both.
+`CELERY_BROKER_URL` defaults to `redis://127.0.0.1:6379/0` and is read from the
+environment, so a real Redis is one variable away. The schedule itself lives in
+`config/settings.py` (`CELERY_BEAT_SCHEDULE`), next to the business rules:
+
+| Job | When | What it does |
+|---|---|---|
+| `market.dispatch_riders` | every minute | moves a timed-out offer to the next rider, starts the first offer for an order that reached `ready` with nobody on it, and wakes a trip that ran through every rider |
+| `market.expire_sub_orders` | every minute | refunds the slices a store never accepted |
+| `market.purge_otps` | 03:15 daily | deletes login codes older than a day |
+| `market.purge_verification_documents` | 03:30 daily | deletes the papers a week after the account was verified |
+| `market.prepare_settlements` | Friday 02:00 | opens the weekly payout list |
+
+Each task is a thin wrapper over `market/services.py`, so the rule is in one
+place and a task can never drift away from what the API does. The old
+management commands still exist for a one-off run (`python manage.py
+dispatch_riders`, `expire_suborders`, `purge_otps --days 7`,
+`purge_verification_documents`), and they call the same services.
+
+**Payouts are prepared, not paid.** `prepare_settlements` opens a `pending`
+settlement for every wallet holding at least `SETTLEMENT_MINIMUM_EGP` (50 EGP),
+once per payee, and moves no money. `settle_wallet` is what marks one paid, and
+that is the call which debits the wallet; it stays a human step because there is
+no bank integration yet, and marking a settlement paid without a transfer would
+put a lie in the ledger.
+
+Tests never touch Redis: they call the task bodies directly and check that every
+job in the schedule is a task the worker can actually find. `CELERY_TASK_ALWAYS_EAGER=1`
+runs jobs in-process for a manual end-to-end run.
 
 ---
 
@@ -903,9 +939,13 @@ Additive migrations only, no model rewrite.
 - **A web view for the gateway page.** The app opens `checkout_url` in the
   external browser and polls the order; with the fake provider it asks you to
   simulate success or failure instead, so the whole flow runs locally.
-- **Automated payouts.** The ledger is correct; `settle_wallet` exists but
-  nothing calls it on a schedule.
-- **SMS / push notifications** to store, rider or buyer when an order moves.
+- **Automated payouts.** The weekly job prepares the payout list and stops
+  there; paying it out is a human step until a bank integration exists.
+- **Push notifications.** Nothing is pushed to a phone: the app polls (the rider
+  home every 20 seconds while it is open, the order screen every 5). FCM needs a
+  Firebase project and a service account, so it is not half-built here; the
+  place it would go is a task next to `market/tasks.py` that calls FCM after an
+  offer, a state change or a delivery.
 - **Distance and routing.** Riders are picked by city, rating and current load,
   not by how far they are from the store: there is no GPS, no distance matrix,
   no ETA and no multi-stop routing.
@@ -919,9 +959,9 @@ Additive migrations only, no model rewrite.
   is suspended and no product is hidden because of a score.
 - **Subscription billing.** The model exists with plans and dates; nothing
   charges or expires it.
-- **A scheduled purge.** `purge_verification_documents` exists and is tested,
-  but nothing runs it on a timer in this repo. Until you schedule it, documents
-  stay on disk.
+- **A running scheduler in this repo.** The beat schedule is defined and
+  tested, but nothing starts it for you: run `celery -A config beat` (and a
+  worker) or the jobs never fire.
 - **A rider photo purge.** The verification documents are deleted a week after
   verification; the rider's profile photo is kept while the account exists, so a
   buyer can recognise who is at the door. Deleting the account deletes it.
