@@ -23,6 +23,7 @@ from .models import (
     ZERO,
     City,
     Delivery,
+    DeliveryOffer,
     DriverProfile,
     Order,
     Policy,
@@ -53,22 +54,29 @@ from .permissions import (
 )
 from .serializers import (
     AssignDriverSerializer,
+    AvailabilitySerializer,
     CitySerializer,
+    DeliveryHandoverSerializer,
+    DeliveryOfferSerializer,
     DeliverySerializer,
     DriverProfileSerializer,
     OrderCreateSerializer,
     OrderSerializer,
     PaySerializer,
+    PickupSerializer,
     PolicyAcceptanceSerializer,
     PolicySerializer,
     PolicySummarySerializer,
     ProductSerializer,
+    RankedRiderSerializer,
     RatingSerializer,
+    ReassignSerializer,
     RejectSerializer,
     ReportActionSerializer,
     ReportCreateSerializer,
     ReportSerializer,
     RiderDeliverySerializer,
+    RiderOfferSerializer,
     RiderProfileSerializer,
     RiderProfileUpdateSerializer,
     StoreSerializer,
@@ -117,6 +125,8 @@ class ApiRootView(APIView):
                 "policies": reverse("policy-list", request=request),
                 "reports": reverse("report-list", request=request),
                 "my_verification": reverse("my-verification", request=request),
+                "rider_offers": reverse("rider-offers", request=request),
+                "admin_deliveries": reverse("admin-deliveries", request=request),
                 "docs": "See README.md for the auth flow and endpoint list.",
             }
         )
@@ -355,6 +365,99 @@ class OrderAssignDriverView(APIView):
                 "delivery": DeliverySerializer(delivery).data,
             }
         )
+
+
+class OrderRiderCandidatesView(APIView):
+    """GET /api/orders/<id>/riders/ - who could take this order, best first.
+
+    Platform only: the ranked list the dispatch runs on, with each rider's
+    rating, photo, vehicle and how many live trips they already hold, plus the
+    offer that is open right now (if any).
+    """
+
+    permission_classes = [IsAdmin]
+
+    def get(self, request, pk):
+        order = get_object_or_404(Order, pk=pk)
+        delivery = getattr(order, "delivery", None)
+        live = services.live_offer_for(delivery) if delivery else None
+        return Response(
+            {
+                "order_id": order.id,
+                "order_status": order.status,
+                "delivery": DeliverySerializer(delivery).data if delivery else None,
+                "live_offer": DeliveryOfferSerializer(live).data if live else None,
+                "candidates": RankedRiderSerializer(
+                    services.ranked_riders(order), many=True
+                ).data,
+                "offers": (
+                    DeliveryOfferSerializer(
+                        delivery.offers.select_related("driver").all()[:20], many=True
+                    ).data
+                    if delivery
+                    else []
+                ),
+            }
+        )
+
+
+class OrderDispatchView(APIView):
+    """POST /api/orders/<id>/dispatch/ - open the trip and ask the best rider."""
+
+    permission_classes = [IsAdmin]
+
+    def post(self, request, pk):
+        order = get_object_or_404(Order, pk=pk)
+        delivery = run(services.start_dispatch, order, request.user)
+        order.refresh_from_db()
+        live = services.live_offer_for(delivery)
+        return Response(
+            {
+                "order": OrderSerializer(order, context={"request": request}).data,
+                "delivery": DeliverySerializer(delivery).data,
+                "offer": DeliveryOfferSerializer(live).data if live else None,
+                "needs_attention": delivery.needs_attention,
+                "attention_reason": delivery.attention_reason,
+            }
+        )
+
+
+class AdminUnassignedDeliveriesView(APIView):
+    """GET /api/admin/deliveries/ - trips nobody is running yet, worst first."""
+
+    permission_classes = [IsAdmin]
+
+    def get(self, request):
+        qs = (
+            Delivery.objects.filter(
+                driver__isnull=True,
+                status=Delivery.Status.PENDING,
+                order__status__in=[
+                    Order.Status.PAID,
+                    Order.Status.ACCEPTED,
+                    Order.Status.READY,
+                ],
+            )
+            .select_related("order", "order__city")
+            .order_by("-needs_attention", "order__created_at")
+        )
+        rows = []
+        for delivery in qs[:50]:
+            live = services.live_offer_for(delivery)
+            rows.append(
+                {
+                    "delivery": DeliverySerializer(delivery).data,
+                    "order_id": delivery.order_id,
+                    "city": delivery.order.city.name if delivery.order.city_id else "",
+                    "offer_round": delivery.offer_round,
+                    "next_offer_at": delivery.next_offer_at,
+                    "needs_attention": delivery.needs_attention,
+                    "attention_reason": delivery.attention_reason,
+                    "live_offer": DeliveryOfferSerializer(live).data if live else None,
+                    "candidates": len(services.ranked_riders(delivery.order)),
+                }
+            )
+        return Response({"count": qs.count(), "deliveries": rows})
 
 
 class OrderRateView(APIView):
@@ -641,7 +744,13 @@ class DeliveryDetailView(APIView):
 
 
 class DeliveryPickupView(APIView):
-    """POST /api/deliveries/<id>/pickup/ - the rider has it from the store."""
+    """POST /api/deliveries/<id>/pickup/ - the rider has it from the store.
+
+    With `{"sub_order": <id>}` it collects that one store's slice; with no body
+    it collects everything that is ready. Each slice moves to `with_driver` on
+    its own, so the order only reaches `with_driver` once every slice is on the
+    bike.
+    """
 
     permission_classes = [IsAuthenticated]
 
@@ -649,13 +758,54 @@ class DeliveryPickupView(APIView):
         delivery = get_object_or_404(visible_deliveries(request.user), pk=pk)
         if not is_admin(request.user) and delivery.driver_id != request.user.id:
             raise PermissionDenied("That delivery is not assigned to you.")
-        run(services.mark_delivery_picked_up, delivery)
+        serializer = PickupSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        sub_order = None
+        sub_order_id = serializer.validated_data.get("sub_order")
+        if sub_order_id:
+            sub_order = get_object_or_404(SubOrder, pk=sub_order_id)
+        delivery = run(services.mark_delivery_picked_up, delivery, sub_order)
         delivery.refresh_from_db()
         return Response(
             {
                 "delivery": RiderDeliverySerializer(delivery).data,
                 "order": OrderSerializer(
                     delivery.order, context={"request": request}
+                ).data,
+            }
+        )
+
+
+class DeliveryReassignView(APIView):
+    """POST /api/deliveries/<id>/reassign/ - the platform moves a live trip.
+
+    Works before and after pickup. The fee follows the trip: whoever delivers
+    it is the one paid, and the handover is on the record for both riders.
+    """
+
+    permission_classes = [IsAdmin]
+
+    def post(self, request, pk):
+        delivery = get_object_or_404(Delivery.objects.select_related("order"), pk=pk)
+        serializer = ReassignSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        delivery = run(
+            services.reassign_delivery,
+            delivery,
+            serializer.validated_data["driver"],
+            request.user,
+            serializer.validated_data.get("reason", ""),
+        )
+        delivery.refresh_from_db()
+        return Response(
+            {
+                "delivery": DeliverySerializer(delivery).data,
+                "order": OrderSerializer(
+                    delivery.order, context={"request": request}
+                ).data,
+                "handovers": DeliveryHandoverSerializer(
+                    delivery.handovers.select_related("from_driver", "to_driver", "by"),
+                    many=True,
                 ).data,
             }
         )
@@ -1015,6 +1165,102 @@ class RiderProfileView(APIView):
             serializer.validated_data.get("photo"),
         )
         return Response(RiderProfileSerializer(profile).data)
+
+
+class RiderOffersView(APIView):
+    """GET /api/rider/offers/ - the trips I am being asked to take right now.
+
+    `offers` is what is open this minute, soonest to run out first; `answered`
+    is what I already said yes or no to, newest first.
+    """
+
+    permission_classes = [IsDriverOrAdmin]
+
+    def get(self, request):
+        profile = services.driver_profile_for(request.user, create=False)
+        mine = (
+            DeliveryOffer.objects.filter(driver=request.user)
+            .select_related("delivery", "delivery__order", "delivery__order__address")
+            .prefetch_related(
+                "delivery__order__sub_orders__store",
+                "delivery__order__sub_orders__items",
+            )
+        )
+        live = mine.filter(
+            status=DeliveryOffer.Status.OFFERED, expires_at__gt=timezone.now()
+        ).order_by("expires_at")
+        answered = mine.exclude(status=DeliveryOffer.Status.OFFERED).order_by(
+            "-created_at"
+        )[:10]
+        return Response(
+            {
+                "is_available": bool(profile.is_available) if profile else False,
+                "verification": services.verification_payload(request.user),
+                "offers": RiderOfferSerializer(live, many=True).data,
+                "answered": RiderOfferSerializer(answered, many=True).data,
+            }
+        )
+
+
+class RiderAvailabilityView(APIView):
+    """POST /api/rider/availability/ - the rider's own switch on new offers.
+
+    Off only stops new offers: a trip already on their bike carries on.
+    """
+
+    permission_classes = [IsDriverOrAdmin]
+
+    def post(self, request):
+        serializer = AvailabilitySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        profile = services.driver_profile_for(request.user, create=False)
+        if profile is None:
+            raise PermissionDenied("Only a rider has a rider profile.")
+        profile.is_available = serializer.validated_data["is_available"]
+        profile.save(update_fields=["is_available", "updated_at"])
+        return Response(RiderProfileSerializer(profile).data)
+
+
+class RiderOfferRespondView(APIView):
+    """POST /api/rider/offers/<id>/accept/  |  /decline/ - answer an offer.
+
+    Accepting makes the trip theirs. Declining moves it straight to the next
+    rider, and the answer says whether somebody else was asked.
+    """
+
+    permission_classes = [IsDriverOrAdmin]
+
+    def post(self, request, pk, action):
+        offer = get_object_or_404(
+            DeliveryOffer.objects.select_related("delivery", "delivery__order"), pk=pk
+        )
+        if offer.driver_id != request.user.id and not is_admin(request.user):
+            raise Http404("No offer here.")
+        rider = request.user if request.user.id == offer.driver_id else offer.driver
+
+        if action == "accept":
+            delivery = run(services.accept_offer, offer, rider)
+            delivery.refresh_from_db()
+            return Response(
+                {
+                    "accepted": True,
+                    "delivery": RiderDeliverySerializer(delivery).data,
+                    "order": OrderSerializer(
+                        delivery.order, context={"request": request}
+                    ).data,
+                }
+            )
+
+        next_offer = run(
+            services.decline_offer, offer, rider, request.data.get("reason", "")
+        )
+        return Response(
+            {
+                "declined": True,
+                "next_offer_sent": next_offer is not None,
+                "next_driver": next_offer.driver_id if next_offer else None,
+            }
+        )
 
 
 class RiderPhotoView(APIView):

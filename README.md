@@ -34,8 +34,8 @@ market/prohibited.py       the prohibited list matcher (Arabic normalisation)
 market/documents.py        private storage for verification documents
 market/content.py          seed_content: upserts the lists and the policies
 market/seed_data.py        the 16 prohibited categories and the 5 policy pages
-market/tests/              235 tests
-market/management/commands/ seed_demo, expire_suborders, purge_otps
+market/tests/              266 tests
+market/management/commands/ seed_demo, expire_suborders, purge_otps, dispatch_riders
 
 app/                       Flutter app: buyer, seller, rider (see below)
 ```
@@ -160,8 +160,10 @@ new -> paid -> accepted -> ready -> with_driver -> delivered -> closed_after_rat
 ```
 
 - `accepted`, `ready` are the store's steps, and only that store can take them.
-- `with_driver` when the rider confirms pickup at the store (the platform
-  assigns the rider first).
+- `with_driver` when the rider confirms pickup at the store. Each store's
+  slice moves on its own pickup, so a two-store order sits at `with_driver`
+  only once both shops have handed their slice over. The platform assigns the
+  rider first (see "How a rider gets the order").
 - `delivered` when the rider confirms drop-off. Store money and rider money are
   released at this point.
 - `closed_after_rating` once the order has been rated.
@@ -172,6 +174,51 @@ rest of the order keeps going.
 
 The order itself shows the least advanced live slice, or `closed_after_rating`
 when every slice is closed, or `cancelled` when every slice was refunded.
+
+### How a rider gets the order
+
+A ready order is offered to riders, best first, and a rider has to take it
+before anything moves.
+
+**Who is asked.** Only a rider who is all of: a driver, active, verified,
+available, and in the order's city (`User.city`). `DriverProfile.is_available`
+is the rider's own switch; turning it off stops new offers and does not touch a
+trip already on their bike.
+
+**The ranking.** Rating first (highest wins), then the fewest live trips
+(`assigned` or `picked_up`), then the most completed trips, then the user id so
+the order is stable between calls. A rider with no ratings yet counts as
+`DEFAULT_RIDER_RATING` (4.00), so a new rider is neither first by accident nor
+last forever. `GET /api/orders/<id>/riders/` shows the list with each rider's
+rating, photo, vehicle and live trip count.
+
+**One offer at a time.** `POST /api/orders/<id>/dispatch/` opens the trip and
+offers it to the top rider. The rider sees it at `GET /api/rider/offers/` with
+the fee, the stores and the seconds left, and answers at
+`POST /api/rider/offers/<id>/accept/` or `/decline/`.
+
+- Accept: the trip is theirs, `assigned`, and any other open offer dies.
+- Decline: the trip goes straight to the next rider in the ranking.
+- No answer within `RIDER_OFFER_TIMEOUT_SECONDS` (120): the offer expires and
+the trip goes to the next rider. `python manage.py dispatch_riders` does this;
+run it from cron every minute or so.
+- Everyone said no: the trip is **not dropped**. It is flagged
+  `needs_attention`, waits out `RIDER_OFFER_RETRY_SECONDS` (300), then the same
+  riders are asked again in a new round, starting from the best one. If nobody
+  is eligible at all (no verified available rider in the city), the order stays
+  `ready`, the flag stays on, and `GET /api/admin/deliveries/` shows the trip
+  with the reason and how many riders were eligible.
+
+The same command also starts the first offer for any order that reached `ready`
+with nobody on it, so a missed dispatch call heals itself on the next tick.
+
+**Handing a trip over.** `POST /api/deliveries/<id>/reassign/`
+(`{"driver": <id>, "reason": "..."}`) moves a live trip to another rider,
+before or after pickup. The goods stay `with_driver` if they were already
+collected, the old rider's accepted offer is marked `reassigned`, and a
+`DeliveryHandover` row records who moved it, who moved it and why. The 30 EGP
+fee is only posted when the trip is delivered, so it follows whoever finishes
+it: the old rider's wallet never moved and the new rider is paid exactly once.
 
 ### Pricing
 
@@ -545,10 +592,13 @@ In a browser, the browsable API also accepts a session login at
 python manage.py test
 ```
 
-71 tests: the cart total and the 3-store limit, the full state machine, the
-split into each wallet, partial refunds, store timeouts, the API endpoints, and
-the auth layer (happy path, wrong code, expired code, attempt limit, resend
-cooldown, hourly cap, replay, hashing, token refresh, and every role boundary).
+266 tests: the cart total and the 3-store limit, the full state machine, the
+split into each wallet, partial refunds, store timeouts, the rider dispatch
+(ranking, one offer at a time, decline, timeout, the new round when everyone
+says no, per-store pickup, handover and the ledger around it), the API
+endpoints, and the auth layer (happy path, wrong code, expired code, attempt
+limit, resend cooldown, hourly cap, replay, hashing, token refresh, and every
+role boundary).
 
 The app has its own suite:
 
@@ -593,7 +643,9 @@ Money is returned as a string (`"235.00"`), never as a float.
 | GET | `/api/orders/<id>/` | participant | one order with sub-orders, items, split |
 | POST | `/api/orders/<id>/pay/` | buyer | mark paid, money lands in the platform account |
 | GET | `/api/orders/<id>/split/` | participant | who gets what |
-| POST | `/api/orders/<id>/assign-driver/` | admin | give the order to a rider |
+| POST | `/api/orders/<id>/assign-driver/` | admin | give the order to a rider directly, past the offers |
+| GET | `/api/orders/<id>/riders/` | admin | the ranked rider list with rating, photo, vehicle and live trips |
+| POST | `/api/orders/<id>/dispatch/` | admin | open the trip and offer it to the best rider |
 | POST | `/api/orders/<id>/rate/` | participant | rate, then close the order |
 | GET | `/api/sub-orders/?store=&status=` | participant | the slices you may see |
 | GET | `/api/sub-orders/<id>/` | participant | one store's slice |
@@ -601,9 +653,15 @@ Money is returned as a string (`"235.00"`), never as a float.
 | POST | `/api/sub-orders/<id>/reject/` | store owner | reject; that slice is refunded |
 | POST | `/api/deliveries/<id>/deliver/` | assigned rider | drop off; store and rider get paid |
 | GET | `/api/deliveries/<id>/` | assigned rider | one delivery: both addresses, item count, fee |
-| POST | `/api/deliveries/<id>/pickup/` | assigned rider | picked the order up; slices go `with_driver` |
+| POST | `/api/deliveries/<id>/pickup/` | assigned rider | `{"sub_order": <id>}` collects that one store's slice; no body collects everything ready |
+| POST | `/api/deliveries/<id>/reassign/` | admin | hand a live trip to another rider, before or after pickup |
 | GET | `/api/payment-methods/` | public | the methods this server accepts right now |
 | GET | `/api/rider/dashboard/` | rider | wallet, today's deliveries and earnings, live trips, short history |
+| GET | `/api/rider/offers/` | rider | the offers open right now, with the fee, the stores and the seconds left |
+| POST | `/api/rider/offers/<id>/accept/` | offered rider | take the trip |
+| POST | `/api/rider/offers/<id>/decline/` | offered rider | pass it on; the answer says who was asked next |
+| POST | `/api/rider/availability/` | rider | `{"is_available": true\|false}`, the switch on new offers |
+| GET | `/api/admin/deliveries/` | admin | trips with no rider yet, the stuck ones first |
 | GET | `/api/verification/` | seller, rider | my review state, the reason, the checks with their expiry, what is missing, my document |
 | GET | `/api/verification/document/` | seller, rider | metadata of my one document (never a link) |
 | POST | `/api/verification/document/` | seller, rider | upload or replace it (multipart: `kind`, `file`) |
@@ -724,6 +782,7 @@ The rider flow:
 
 - **Rider home**: the wallet balance, today's deliveries and what they earned
   today, the live trips (accepted, ready, on the way) and a short history.
+  Offers are on the API (`/api/rider/offers/`) but not on this screen yet.
 - **Delivery screen**: the stores to collect from with their addresses and
   phones, the buyer's address, the item count, the note, and the 30 EGP fee.
   "استلمت من المحل" marks the pickup and moves the slices to `with_driver`;
@@ -847,10 +906,17 @@ Additive migrations only, no model rewrite.
 - **Automated payouts.** The ledger is correct; `settle_wallet` exists but
   nothing calls it on a schedule.
 - **SMS / push notifications** to store, rider or buyer when an order moves.
-- **Rider assignment.** It is manual, from the admin or the API: no
-  nearby-rider search, no ETA, no multi-pickup routing.
+- **Distance and routing.** Riders are picked by city, rating and current load,
+  not by how far they are from the store: there is no GPS, no distance matrix,
+  no ETA and no multi-stop routing.
+- **An offers screen in the app.** The rider API for offers, accept, decline and
+  the availability switch is built and tested, but the Flutter rider side still
+  shows live trips only: there is no "new trip" card yet, and no push
+  notification when an offer lands, so a rider has to open the app to see one.
 - **Search, categories, product images, stock counts, opening hours, promos.**
-- **Ratings affecting anything.** Stored, never averaged, nobody suspended.
+- **Ratings affecting anything but the rider ranking.** A rider's average score
+  now decides who gets asked first. Store ratings are still only stored: nobody
+  is suspended and no product is hidden because of a score.
 - **Subscription billing.** The model exists with plans and dates; nothing
   charges or expires it.
 - **A scheduled purge.** `purge_verification_documents` exists and is tested,

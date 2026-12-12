@@ -18,7 +18,7 @@ from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, Permis
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction as db_transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 
 from .documents import (
@@ -209,6 +209,10 @@ class DriverProfile(TimeStampedModel):
     #: private on disk; shown to the buyer and the seller of a live order
     photo = models.FileField(
         upload_to=rider_photo_path, storage=rider_photo_storage, max_length=255, blank=True
+    )
+    is_available = models.BooleanField(
+        default=True,
+        help_text="The rider's own switch: off means no new offers, live trips carry on",
     )
     verification_status = models.CharField(
         max_length=10, choices=VerificationStatus.choices, default=VerificationStatus.PENDING
@@ -593,6 +597,9 @@ class SubOrder(TimeStampedModel):
     )
     accepted_at = models.DateTimeField(null=True, blank=True)
     ready_at = models.DateTimeField(null=True, blank=True)
+    picked_up_at = models.DateTimeField(
+        null=True, blank=True, help_text="When the rider collected this store's slice"
+    )
     delivered_at = models.DateTimeField(null=True, blank=True)
     closed_at = models.DateTimeField(null=True, blank=True)
 
@@ -674,6 +681,15 @@ class Delivery(TimeStampedModel):
     assigned_at = models.DateTimeField(null=True, blank=True)
     picked_up_at = models.DateTimeField(null=True, blank=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
+    reassigned_at = models.DateTimeField(null=True, blank=True)
+    #: which pass over the rider list we are on (a new pass after everyone said no)
+    offer_round = models.PositiveIntegerField(default=0)
+    #: when the next pass may start; null while an offer is live or a rider is on it
+    next_offer_at = models.DateTimeField(null=True, blank=True)
+    needs_attention = models.BooleanField(
+        default=False, help_text="Nobody has taken this trip yet; the platform should look"
+    )
+    attention_reason = models.CharField(max_length=255, blank=True)
 
     class Meta:
         ordering = ["-created_at"]
@@ -692,6 +708,98 @@ class Delivery(TimeStampedModel):
             Order.Status.CLOSED_AFTER_RATING,
             Order.Status.CANCELLED,
         )
+
+
+class DeliveryOffer(TimeStampedModel):
+    """One rider being asked to take one trip, and what they said.
+
+    Offers go out one at a time, best rider first: rank 1, then rank 2 after a
+    decline or a timeout. When the list runs out a new round starts after a
+    pause, so an order is never left silently without a rider.
+    """
+
+    class Status(models.TextChoices):
+        OFFERED = "offered", "Offered"
+        ACCEPTED = "accepted", "Accepted"
+        DECLINED = "declined", "Declined"
+        EXPIRED = "expired", "Expired (no answer)"
+        SUPERSEDED = "superseded", "Given to another rider"
+        REASSIGNED = "reassigned", "Taken back from this rider"
+
+    delivery = models.ForeignKey(Delivery, on_delete=models.CASCADE, related_name="offers")
+    driver = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="delivery_offers"
+    )
+    round = models.PositiveIntegerField(default=1, help_text="Which pass over the rider list")
+    rank = models.PositiveIntegerField(default=1, help_text="Position in that pass, 1 is best")
+    #: what the ranking saw when it picked this rider
+    rating_snapshot = models.DecimalField(max_digits=4, decimal_places=2, null=True, blank=True)
+    live_deliveries_snapshot = models.PositiveIntegerField(default=0)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.OFFERED)
+    expires_at = models.DateTimeField()
+    responded_at = models.DateTimeField(null=True, blank=True)
+    note = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["delivery", "driver", "round"], name="one_offer_per_driver_per_round"
+            ),
+            models.UniqueConstraint(
+                fields=["delivery"],
+                condition=Q(status="offered"),
+                name="one_live_offer_per_delivery",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Offer #{self.pk} order {self.delivery.order_id} to {self.driver_id} ({self.status})"
+
+    @property
+    def is_live(self) -> bool:
+        return self.status == self.Status.OFFERED and self.expires_at > timezone.now()
+
+
+class DeliveryHandover(TimeStampedModel):
+    """A trip changing hands, so both riders' history stays honest.
+
+    The delivery fee is only posted when the trip is delivered, so a handover
+    before that moves the fee with the trip and leaves the ledger untouched.
+    """
+
+    delivery = models.ForeignKey(Delivery, on_delete=models.CASCADE, related_name="handovers")
+    from_driver = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="handovers_out",
+    )
+    to_driver = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="handovers_in",
+    )
+    by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="handovers_made",
+    )
+    reason = models.CharField(max_length=255, blank=True)
+    was_picked_up = models.BooleanField(
+        default=False, help_text="The goods were already on the old rider's bike"
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Order {self.delivery.order_id}: {self.from_driver_id} -> {self.to_driver_id}"
 
 
 # ---------------------------------------------------------------------------

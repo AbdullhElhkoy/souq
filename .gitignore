@@ -32,3 +32,6 @@ Thumbs.db
 
 # Verification documents (private, never committed)
 private_verification_docs/
+
+# Rider photos (private, never committed)
+private_rider_photos/

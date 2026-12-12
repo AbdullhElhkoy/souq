@@ -12,6 +12,8 @@ from .models import (
     Address,
     City,
     Delivery,
+    DeliveryHandover,
+    DeliveryOffer,
     DriverProfile,
     Order,
     OrderItem,
@@ -201,9 +203,55 @@ class OrderItemAdmin(admin.ModelAdmin):
 
 @admin.register(Delivery)
 class DeliveryAdmin(admin.ModelAdmin):
-    list_display = ("id", "order", "driver", "status", "fee", "assigned_at", "delivered_at")
-    list_filter = ("status",)
+    list_display = (
+        "id",
+        "order",
+        "driver",
+        "status",
+        "fee",
+        "offer_round",
+        "needs_attention",
+        "assigned_at",
+        "delivered_at",
+    )
+    list_filter = ("status", "needs_attention")
     search_fields = ("order__id", "driver__phone")
+
+
+@admin.register(DeliveryOffer)
+class DeliveryOfferAdmin(admin.ModelAdmin):
+    """The offer trail: who was asked, in what order, and what they said."""
+
+    list_display = (
+        "id",
+        "delivery",
+        "driver",
+        "round",
+        "rank",
+        "status",
+        "expires_at",
+        "responded_at",
+    )
+    list_filter = ("status", "round")
+    search_fields = ("delivery__order__id", "driver__phone")
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(DeliveryHandover)
+class DeliveryHandoverAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "delivery",
+        "from_driver",
+        "to_driver",
+        "was_picked_up",
+        "by",
+        "created_at",
+    )
+    search_fields = ("delivery__order__id", "from_driver__phone", "to_driver__phone")
+
+    def has_add_permission(self, request):
+        return False
 
 
 @admin.register(Payment)
@@ -250,8 +298,15 @@ class SubscriptionAdmin(admin.ModelAdmin):
 
 @admin.register(DriverProfile)
 class DriverProfileAdmin(admin.ModelAdmin):
-    list_display = ("user", "vehicle", "verification_status", "verified_at", "created_at")
-    list_filter = ("verification_status",)
+    list_display = (
+        "user",
+        "vehicle",
+        "is_available",
+        "verification_status",
+        "verified_at",
+        "created_at",
+    )
+    list_filter = ("verification_status", "is_available")
     search_fields = ("user__phone", "user__full_name")
     readonly_fields = ("verified_at", "verified_by")
     actions = ("mark_verified", "mark_rejected")

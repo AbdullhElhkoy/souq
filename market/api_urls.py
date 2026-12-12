@@ -59,6 +59,17 @@ urlpatterns = [
     ),
     # rider
     path("rider/dashboard/", views.RiderDashboardView.as_view(), name="rider-dashboard"),
+    path("rider/offers/", views.RiderOffersView.as_view(), name="rider-offers"),
+    path(
+        "rider/offers/<int:pk>/<str:action>/",
+        views.RiderOfferRespondView.as_view(),
+        name="rider-offer-respond",
+    ),
+    path(
+        "rider/availability/",
+        views.RiderAvailabilityView.as_view(),
+        name="rider-availability",
+    ),
     path("rider/profile/", views.RiderProfileView.as_view(), name="rider-profile"),
     path("riders/<int:pk>/photo/", views.RiderPhotoView.as_view(), name="rider-photo"),
     # seller
@@ -73,6 +84,16 @@ urlpatterns = [
         "orders/<int:pk>/assign-driver/",
         views.OrderAssignDriverView.as_view(),
         name="order-assign-driver",
+    ),
+    path(
+        "orders/<int:pk>/riders/",
+        views.OrderRiderCandidatesView.as_view(),
+        name="order-riders",
+    ),
+    path(
+        "orders/<int:pk>/dispatch/",
+        views.OrderDispatchView.as_view(),
+        name="order-dispatch",
     ),
     path("orders/<int:pk>/rate/", views.OrderRateView.as_view(), name="order-rate"),
     path("orders/<int:pk>/pay/intent/", views.PaymentIntentView.as_view(), name="order-pay-intent"),
@@ -102,6 +123,16 @@ urlpatterns = [
         "deliveries/<int:pk>/pickup/",
         views.DeliveryPickupView.as_view(),
         name="delivery-pickup",
+    ),
+    path(
+        "deliveries/<int:pk>/reassign/",
+        views.DeliveryReassignView.as_view(),
+        name="delivery-reassign",
+    ),
+    path(
+        "admin/deliveries/",
+        views.AdminUnassignedDeliveriesView.as_view(),
+        name="admin-deliveries",
     ),
     path(
         "deliveries/<int:pk>/deliver/",

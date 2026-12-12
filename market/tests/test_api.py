@@ -109,9 +109,18 @@ class ApiTests(TestCase):
             f"/api/orders/{order_id}/assign-driver/", {"driver": self.driver.id}, format="json"
         )
         self.assertEqual(assigned.status_code, 200, assigned.content)
-        self.assertEqual(assigned.json()["order"]["status"], "with_driver")
+        # assigning a rider does not move the slices: each store's slice moves to
+        # `with_driver` when the rider actually collects it, and the order only
+        # follows once every slice is on the bike
+        self.assertEqual(assigned.json()["order"]["status"], "ready")
 
         delivery_id = assigned.json()["delivery"]["id"]
+        picked = self.as_user(self.driver).post(
+            f"/api/deliveries/{delivery_id}/pickup/", {}, format="json"
+        )
+        self.assertEqual(picked.status_code, 200, picked.content)
+        self.assertEqual(picked.json()["order"]["status"], "with_driver")
+
         delivered = self.as_user(self.driver).post(
             f"/api/deliveries/{delivery_id}/deliver/", {}, format="json"
         )

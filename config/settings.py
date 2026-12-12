@@ -84,6 +84,16 @@ DELIVERY_FEE_EGP = Decimal("30.00")    # per order, one rider can collect from u
 MAX_STORES_PER_ORDER = 3
 STORE_ACCEPT_TIMEOUT_MINUTES = 15      # store must accept its sub-order within this window
 
+# --- Rider dispatch ---
+# Offers go out one rider at a time, best ranked first. A rider has this long to
+# answer before the trip moves on to the next one; when the list runs out the
+# same riders are asked again after the pause, so an order is never left
+# without a rider by accident.
+RIDER_OFFER_TIMEOUT_SECONDS = 120       # two minutes to accept or decline
+RIDER_OFFER_RETRY_SECONDS = 300         # pause before asking the same riders again
+#: what an unrated rider is treated as while ranking (so a new rider is not last)
+DEFAULT_RIDER_RATING = Decimal("4.00")
+
 # The platform's own account. All buyer money lands here first and is split internally.
 PLATFORM_PHONE = "+201000000000"
 PLATFORM_DISPLAY_NAME = "سوق"

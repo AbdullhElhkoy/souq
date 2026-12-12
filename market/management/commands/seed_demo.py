@@ -3,9 +3,11 @@
     python manage.py seed_demo
 """
 
+import base64
 from datetime import timedelta
 from decimal import Decimal
 
+from django.core.files.base import ContentFile
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
@@ -21,6 +23,30 @@ from market.models import (
     VerificationCheck,
     VerificationStatus,
 )
+
+#: a 1x1 grey JPEG, so a seeded rider has a photo the buyer can open
+demo_photo_bytes = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a"
+    "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAA"
+    "AAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q=="
+)
+
+
+def dress_rider(driver, vehicle, plate):
+    """A rider card the platform can verify: name, vehicle, plate and a photo."""
+    profile = services.driver_profile_for(driver)
+    changed = False
+    if not profile.vehicle:
+        profile.vehicle = vehicle
+        changed = True
+    if not profile.vehicle_plate:
+        profile.vehicle_plate = plate
+        changed = True
+    if changed:
+        profile.save()
+    if not profile.photo:
+        profile.photo.save("demo-rider.jpg", ContentFile(demo_photo_bytes), save=True)
+    return profile
 
 
 class Command(BaseCommand):
@@ -40,13 +66,20 @@ class Command(BaseCommand):
             buyer.set_unusable_password()
             buyer.save()
 
-        driver, created = User.objects.get_or_create(
-            phone="+201000000001",
-            defaults={"full_name": "Demo Rider", "role": User.Role.DRIVER, "city": city},
-        )
-        if created:
-            driver.set_unusable_password()
-            driver.save()
+        drivers = []
+        for phone, name, vehicle, plate in (
+            ("+201000000001", "Demo Rider", "موتوسيكل", "س ص ع 1234"),
+            ("+201000000004", "Second Rider", "دراجة", "ط ي ك 5678"),
+        ):
+            driver, created = User.objects.get_or_create(
+                phone=phone,
+                defaults={"full_name": name, "role": User.Role.DRIVER, "city": city},
+            )
+            if created:
+                driver.set_unusable_password()
+                driver.save()
+            dress_rider(driver, vehicle, plate)
+            drivers.append(driver)
 
         sellers = []
         for index, name in enumerate(["خضار الأمانة", "بقالة النور"], start=2):
@@ -99,19 +132,20 @@ class Command(BaseCommand):
                 )
 
         rider_policy = Policy.objects.filter(slug="terms-riders").first()
-        if rider_policy is not None:
-            services.accept_policy(driver, rider_policy)
-        if not driver.verification_checks.filter(
-            kind=VerificationCheck.Kind.POLICE_CLEARANCE
-        ).exists():
-            services.record_verification_check(
-                VerificationCheck.Kind.POLICE_CLEARANCE,
-                "PC-DEMO-0001",
-                driver=driver,
-                checked_at=timezone.localdate(),
-                expires_at=timezone.localdate() + timedelta(days=365),
-            )
-        services.set_driver_verification(driver, VerificationStatus.VERIFIED)
+        for driver in drivers:
+            if rider_policy is not None:
+                services.accept_policy(driver, rider_policy)
+            if not driver.verification_checks.filter(
+                kind=VerificationCheck.Kind.POLICE_CLEARANCE
+            ).exists():
+                services.record_verification_check(
+                    VerificationCheck.Kind.POLICE_CLEARANCE,
+                    f"PC-DEMO-{driver.id:04d}",
+                    driver=driver,
+                    checked_at=timezone.localdate(),
+                    expires_at=timezone.localdate() + timedelta(days=365),
+                )
+            services.set_driver_verification(driver, VerificationStatus.VERIFIED)
 
         Address.objects.get_or_create(
             user=buyer,
@@ -129,5 +163,5 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS("Demo data ready."))
         self.stdout.write("Buyer  : +201000000100")
         self.stdout.write("Seller : +201000000002 / +201000000003")
-        self.stdout.write("Driver : +201000000001")
+        self.stdout.write("Driver : +201000000001 / +201000000004")
         self.stdout.write("City   : shebin-el-kom (id %s)" % city.id)

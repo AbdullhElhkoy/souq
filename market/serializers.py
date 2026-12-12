@@ -9,6 +9,8 @@ from .models import (
     Address,
     City,
     Delivery,
+    DeliveryHandover,
+    DeliveryOffer,
     DriverProfile,
     Order,
     OrderItem,
@@ -335,13 +337,184 @@ class RiderDeliverySerializer(serializers.ModelSerializer):
     def get_stores(self, obj):
         return [
             {
+                "sub_order_id": sub.id,
                 "name": sub.store.name,
                 "address": sub.store.address_text,
                 "phone": sub.store.phone,
+                "status": sub.status,
+                "picked_up": bool(sub.picked_up_at),
+                "picked_up_at": sub.picked_up_at,
             }
             for sub in obj.order.sub_orders.all()
             if sub.status not in SubOrder.VOID_STATUSES
         ]
+
+
+class RankedRiderSerializer(serializers.Serializer):
+    """One line of the rider ranking for an order: who, how good, how busy."""
+
+    driver_id = serializers.IntegerField()
+    name = serializers.CharField()
+    phone = serializers.CharField()
+    vehicle = serializers.CharField(allow_blank=True)
+    vehicle_plate = serializers.CharField(allow_blank=True)
+    photo_url = serializers.CharField(allow_null=True)
+    rating = serializers.DecimalField(max_digits=4, decimal_places=2)
+    rating_count = serializers.IntegerField()
+    live_deliveries = serializers.IntegerField()
+    deliveries_done = serializers.IntegerField()
+
+
+class DeliveryOfferSerializer(serializers.ModelSerializer):
+    """One offer, as the platform and the rider see it."""
+
+    driver_name = serializers.CharField(source="driver.full_name", read_only=True)
+    driver_phone = serializers.CharField(source="driver.phone", read_only=True)
+    order_id = serializers.IntegerField(source="delivery.order_id", read_only=True)
+    rating = serializers.DecimalField(
+        source="rating_snapshot", max_digits=4, decimal_places=2, read_only=True
+    )
+    seconds_left = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DeliveryOffer
+        fields = [
+            "id",
+            "delivery",
+            "order_id",
+            "driver",
+            "driver_name",
+            "driver_phone",
+            "round",
+            "rank",
+            "rating",
+            "live_deliveries_snapshot",
+            "status",
+            "expires_at",
+            "responded_at",
+            "note",
+            "seconds_left",
+        ]
+        read_only_fields = fields
+
+    def get_seconds_left(self, obj):
+        if obj.status != DeliveryOffer.Status.OFFERED:
+            return 0
+        from django.utils import timezone
+
+        left = (obj.expires_at - timezone.now()).total_seconds()
+        return max(0, int(left))
+
+
+class RiderOfferSerializer(serializers.ModelSerializer):
+    """An offer as the rider's phone shows it: what the trip is and pays."""
+
+    delivery_id = serializers.IntegerField(source="delivery.id", read_only=True)
+    order_id = serializers.IntegerField(source="delivery.order_id", read_only=True)
+    fee = serializers.SerializerMethodField()
+    buyer_address = serializers.SerializerMethodField()
+    items_count = serializers.SerializerMethodField()
+    stores = serializers.SerializerMethodField()
+    notes = serializers.CharField(source="delivery.order.notes", read_only=True)
+    seconds_left = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DeliveryOffer
+        fields = [
+            "id",
+            "delivery_id",
+            "order_id",
+            "status",
+            "round",
+            "rank",
+            "expires_at",
+            "seconds_left",
+            "fee",
+            "buyer_address",
+            "items_count",
+            "notes",
+            "stores",
+        ]
+        read_only_fields = fields
+
+    def get_fee(self, obj):
+        return money_str(obj.delivery.fee)
+
+    def get_seconds_left(self, obj):
+        if obj.status != DeliveryOffer.Status.OFFERED:
+            return 0
+        from django.utils import timezone
+
+        left = (obj.expires_at - timezone.now()).total_seconds()
+        return max(0, int(left))
+
+    def get_buyer_address(self, obj):
+        order = obj.delivery.order
+        if order.address_text:
+            return order.address_text
+        address = order.address
+        if address is None:
+            return ""
+        return f"{address.line1} {address.details}".strip()
+
+    def get_items_count(self, obj):
+        return sum(
+            item.quantity
+            for sub in obj.delivery.order.sub_orders.all()
+            if sub.status not in SubOrder.VOID_STATUSES
+            for item in sub.items.all()
+        )
+
+    def get_stores(self, obj):
+        return [
+            {
+                "sub_order_id": sub.id,
+                "name": sub.store.name,
+                "address": sub.store.address_text,
+                "phone": sub.store.phone,
+            }
+            for sub in obj.delivery.order.sub_orders.all()
+            if sub.status not in SubOrder.VOID_STATUSES
+        ]
+
+
+class DeliveryHandoverSerializer(serializers.ModelSerializer):
+    from_name = serializers.CharField(source="from_driver.full_name", read_only=True)
+    to_name = serializers.CharField(source="to_driver.full_name", read_only=True)
+    by_name = serializers.CharField(source="by.full_name", read_only=True)
+
+    class Meta:
+        model = DeliveryHandover
+        fields = [
+            "id",
+            "from_driver",
+            "from_name",
+            "to_driver",
+            "to_name",
+            "by",
+            "by_name",
+            "reason",
+            "was_picked_up",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class PickupSerializer(serializers.Serializer):
+    """One store's slice; with no id, everything that is ready right now."""
+
+    sub_order = serializers.IntegerField(required=False, allow_null=True)
+
+
+class ReassignSerializer(serializers.Serializer):
+    driver = serializers.PrimaryKeyRelatedField(
+        queryset=User.objects.filter(role=User.Role.DRIVER)
+    )
+    reason = serializers.CharField(required=False, allow_blank=True, max_length=255)
+
+
+class AvailabilitySerializer(serializers.Serializer):
+    is_available = serializers.BooleanField()
 
 
 class PaymentSerializer(serializers.ModelSerializer):
@@ -713,6 +886,7 @@ class RiderProfileSerializer(serializers.ModelSerializer):
     phone = serializers.CharField(source="user.phone", read_only=True)
     missing = serializers.ListField(source="missing_profile_fields", read_only=True)
     photo_url = serializers.SerializerMethodField()
+    city = serializers.SerializerMethodField()
 
     class Meta:
         model = DriverProfile
@@ -720,9 +894,11 @@ class RiderProfileSerializer(serializers.ModelSerializer):
             "id",
             "full_name",
             "phone",
+            "city",
             "vehicle",
             "vehicle_plate",
             "photo_url",
+            "is_available",
             "verification_status",
             "verification_reason",
             "verified_at",
@@ -733,6 +909,9 @@ class RiderProfileSerializer(serializers.ModelSerializer):
     def get_photo_url(self, obj):
         # a path on this API, never a public file URL
         return f"/api/riders/{obj.user_id}/photo/" if obj.photo else None
+
+    def get_city(self, obj):
+        return obj.user.city.name if obj.user.city_id else None
 
 
 class RiderProfileUpdateSerializer(serializers.Serializer):

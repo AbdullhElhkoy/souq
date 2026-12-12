@@ -10,11 +10,14 @@ from datetime import timedelta
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction as db_transaction
+from django.db.models import Avg, Count, Q
 from django.utils import timezone
 
 from .models import (
     ZERO,
     Delivery,
+    DeliveryHandover,
+    DeliveryOffer,
     DriverProfile,
     Order,
     OrderItem,
@@ -23,6 +26,7 @@ from .models import (
     Policy,
     PolicyAcceptance,
     Product,
+    Rating,
     Report,
     Settlement,
     Store,
@@ -417,7 +421,12 @@ def advance_sub_order(sub_order: SubOrder, to_status=None):
 
 
 def assign_driver(order: Order, driver: User):
-    """One rider per order. Every live slice must be ready first."""
+    """Platform only: hand the order to a rider, straight past the offers.
+
+    The slices stay `ready` until the rider actually collects them, one store
+    at a time (see `mark_delivery_picked_up`). If somebody else is already on
+    the trip, this is a reassignment and goes through the handover path.
+    """
     if driver.role != User.Role.DRIVER:
         raise ValidationError({"driver": "That user is not a driver."})
     require_verified_driver(driver)
@@ -427,6 +436,11 @@ def assign_driver(order: Order, driver: User):
     active = [s for s in order.sub_orders.all() if s.status not in VOID]
     if not active:
         raise ValidationError({"order": "Nothing left to deliver on this order."})
+
+    existing = getattr(order, "delivery", None)
+    if existing is not None and existing.driver_id and existing.driver_id != driver.id:
+        return reassign_delivery(existing, driver, reason="assigned by the platform")
+
     not_ready = [s for s in active if s.status != SubOrder.Status.READY]
     if not_ready:
         names = ", ".join(s.store.name for s in not_ready)
@@ -437,39 +451,71 @@ def assign_driver(order: Order, driver: User):
         delivery, _ = Delivery.objects.get_or_create(
             order=order, defaults={"fee": money(order.delivery_fee)}
         )
+        # a live offer to somebody else is moot now
+        delivery.offers.filter(status=DeliveryOffer.Status.OFFERED).update(
+            status=DeliveryOffer.Status.SUPERSEDED, responded_at=now
+        )
         delivery.driver = driver
         delivery.status = Delivery.Status.ASSIGNED
         delivery.assigned_at = now
+        delivery.needs_attention = False
+        delivery.attention_reason = ""
+        delivery.next_offer_at = None
         delivery.save()
-
-        for sub in active:
-            set_sub_order_status(sub, SubOrder.Status.WITH_DRIVER)
-        order.status = Order.Status.WITH_DRIVER
-        order.save(update_fields=["status", "updated_at"])
     return delivery
 
 
-def mark_delivery_picked_up(delivery: Delivery):
-    """Rider collected from the store(s).
+def mark_delivery_picked_up(delivery: Delivery, sub_order: SubOrder | None = None):
+    """The rider collected from one store, or from every store that is ready.
 
-    The slices already moved to `with_driver` when the order was assigned; this
-    records the pickup itself, and moves any slice that was still waiting at the
-    store so the buyer sees the truth.
+    Each slice moves to `with_driver` on its own pickup, so the buyer sees the
+    truth when one shop is still packing. The delivery itself only counts as
+    picked up once nothing is left waiting at a store, and the order only
+    reaches `with_driver` at that point (order status follows its slowest
+    slice).
     """
     if delivery.driver_id is None:
         raise ValidationError({"delivery": "Assign a driver before picking up."})
     require_verified_driver(delivery.driver)
-    if delivery.status not in (Delivery.Status.PENDING, Delivery.Status.ASSIGNED):
+    if delivery.status not in (
+        Delivery.Status.PENDING,
+        Delivery.Status.ASSIGNED,
+        Delivery.Status.PICKED_UP,
+    ):
         raise ValidationError({"delivery": f"Delivery is '{delivery.status}'."})
 
-    with db_transaction.atomic():
-        delivery.status = Delivery.Status.PICKED_UP
-        delivery.picked_up_at = timezone.now()
-        delivery.save(update_fields=["status", "picked_up_at", "updated_at"])
+    live = [s for s in delivery.order.sub_orders.all() if s.status not in VOID]
+    if sub_order is not None:
+        if sub_order.order_id != delivery.order_id:
+            raise ValidationError({"sub_order": "That slice belongs to another order."})
+        if sub_order.status == SubOrder.Status.WITH_DRIVER:
+            raise ValidationError({"sub_order": "That slice is already picked up."})
+        if sub_order.status != SubOrder.Status.READY:
+            raise ValidationError(
+                {"sub_order": f"That slice is '{sub_order.status}', not ready for pickup."}
+            )
+        targets = [sub_order]
+    else:
+        targets = [s for s in live if s.status == SubOrder.Status.READY]
+    if not targets:
+        raise ValidationError({"delivery": "Nothing left to pick up."})
 
-        for sub in delivery.order.sub_orders.all():
-            if sub.status == SubOrder.Status.READY:
-                set_sub_order_status(sub, SubOrder.Status.WITH_DRIVER)
+    now = timezone.now()
+    with db_transaction.atomic():
+        for sub in targets:
+            set_sub_order_status(sub, SubOrder.Status.WITH_DRIVER)
+            sub.picked_up_at = now
+            sub.save(update_fields=["picked_up_at", "updated_at"])
+
+        waiting = [
+            s
+            for s in delivery.order.sub_orders.all()
+            if s.status not in VOID and s.status != SubOrder.Status.WITH_DRIVER
+        ]
+        if not waiting:
+            delivery.status = Delivery.Status.PICKED_UP
+            delivery.picked_up_at = delivery.picked_up_at or now
+        delivery.save(update_fields=["status", "picked_up_at", "updated_at"])
     return delivery
 
 
@@ -477,21 +523,388 @@ def mark_delivery_delivered(delivery: Delivery):
     """Rider dropped the order off: stores get paid, the rider gets paid."""
     if delivery.status not in (Delivery.Status.ASSIGNED, Delivery.Status.PICKED_UP):
         raise ValidationError({"delivery": f"Delivery is '{delivery.status}'."})
+    if delivery.driver_id is None:
+        raise ValidationError({"delivery": "That trip has no rider."})
 
     order = delivery.order
+    now = timezone.now()
     with db_transaction.atomic():
         delivery.status = Delivery.Status.DELIVERED
-        delivery.delivered_at = timezone.now()
+        delivery.delivered_at = now
         delivery.save()
 
         for sub in order.sub_orders.all():
+            # a slice still at the store was collected on the way out
+            if sub.status == SubOrder.Status.READY:
+                set_sub_order_status(sub, SubOrder.Status.WITH_DRIVER)
+                sub.picked_up_at = sub.picked_up_at or now
+                sub.save(update_fields=["picked_up_at", "updated_at"])
             if sub.status == SubOrder.Status.WITH_DRIVER:
                 set_sub_order_status(sub, SubOrder.Status.DELIVERED)
 
-        order.delivered_at = timezone.now()
+        order.delivered_at = now
         order.save(update_fields=["delivered_at", "updated_at"])
         release_rider_earning(delivery)
         refresh_order_status(order)
+    return delivery
+
+
+# ---------------------------------------------------------------------------
+# Dispatch: asking riders, one at a time
+# ---------------------------------------------------------------------------
+
+#: a rider is busy while one of these is open
+LIVE_DELIVERY_STATUSES = (Delivery.Status.ASSIGNED, Delivery.Status.PICKED_UP)
+
+
+def offer_timeout() -> timedelta:
+    return timedelta(seconds=int(getattr(settings, "RIDER_OFFER_TIMEOUT_SECONDS", 120)))
+
+
+def offer_retry_delay() -> timedelta:
+    return timedelta(seconds=int(getattr(settings, "RIDER_OFFER_RETRY_SECONDS", 300)))
+
+
+def default_rider_rating() -> Decimal:
+    """What an unrated rider counts as, so a new rider is not always last."""
+    return money(Decimal(getattr(settings, "DEFAULT_RIDER_RATING", Decimal("4.00"))))
+
+
+def rider_rating(driver: User) -> Decimal:
+    """A rider's average score from buyers, or the platform default with none."""
+    average = Rating.objects.filter(driver=driver).aggregate(avg=Avg("score"))["avg"]
+    if average is None:
+        return default_rider_rating()
+    return money(Decimal(average))
+
+
+def live_deliveries_for(driver: User) -> int:
+    return Delivery.objects.filter(driver=driver, status__in=LIVE_DELIVERY_STATUSES).count()
+
+
+def ranked_riders(order: Order, exclude_ids=()) -> list:
+    """The riders who could take this order, best first.
+
+    Eligible means: a driver, active, verified, available, and in the order's
+    city. Ranked by rating (highest first), then by how many live trips they
+    already hold (fewest first), then by experience, then by id so the order is
+    stable between calls.
+    """
+    exclude = {i for i in exclude_ids if i}
+    profiles = (
+        DriverProfile.objects.filter(
+            user__role=User.Role.DRIVER,
+            user__is_active=True,
+            user__city=order.city,
+            verification_status=VerificationStatus.VERIFIED,
+            is_available=True,
+        )
+        .exclude(user_id__in=exclude)
+        .select_related("user")
+        .annotate(
+            rating_avg=Avg("user__driver_ratings__score"),
+            rating_count=Count("user__driver_ratings", distinct=True),
+            live_count=Count(
+                "user__deliveries",
+                filter=Q(user__deliveries__status__in=LIVE_DELIVERY_STATUSES),
+                distinct=True,
+            ),
+            done_count=Count(
+                "user__deliveries",
+                filter=Q(user__deliveries__status=Delivery.Status.DELIVERED),
+                distinct=True,
+            ),
+        )
+    )
+
+    rows = []
+    for profile in profiles:
+        rating = (
+            money(Decimal(profile.rating_avg))
+            if profile.rating_avg is not None
+            else default_rider_rating()
+        )
+        rows.append(
+            {
+                "driver_id": profile.user_id,
+                "name": profile.user.full_name or profile.user.phone,
+                "phone": profile.user.phone,
+                "vehicle": profile.vehicle,
+                "vehicle_plate": profile.vehicle_plate,
+                "photo_url": (
+                    f"/api/riders/{profile.user_id}/photo/" if profile.photo else None
+                ),
+                "rating": rating,
+                "rating_count": profile.rating_count,
+                "live_deliveries": profile.live_count,
+                "deliveries_done": profile.done_count,
+            }
+        )
+    rows.sort(
+        key=lambda row: (
+            -row["rating"],
+            row["live_deliveries"],
+            -row["deliveries_done"],
+            row["driver_id"],
+        )
+    )
+    return rows
+
+
+def live_offer_for(delivery: Delivery):
+    return delivery.offers.filter(status=DeliveryOffer.Status.OFFERED).first()
+
+
+def offer_next_rider(delivery: Delivery, exclude_ids=(), round_no=None):
+    """Ask the best rider who has not been asked yet in this pass.
+
+    Returns the new offer, or None when this pass is spent: then the trip waits
+    out a pause and a new pass starts, so the order is never dropped.
+    """
+    if delivery.driver_id:
+        raise ValidationError({"delivery": "A rider already has this trip."})
+
+    now = timezone.now()
+    round_no = round_no or max(delivery.offer_round, 1)
+    asked = set(delivery.offers.filter(round=round_no).values_list("driver_id", flat=True))
+    asked |= {i for i in exclude_ids if i}
+    candidates = ranked_riders(delivery.order, exclude_ids=asked)
+
+    if not candidates:
+        delivery.offer_round = round_no + 1
+        delivery.next_offer_at = now + offer_retry_delay()
+        delivery.needs_attention = True
+        delivery.attention_reason = (
+            "No rider left in this pass: everyone declined or timed out. "
+            "The same riders are asked again after the pause."
+        )
+        delivery.save(
+            update_fields=[
+                "offer_round",
+                "next_offer_at",
+                "needs_attention",
+                "attention_reason",
+                "updated_at",
+            ]
+        )
+        return None
+
+    top = candidates[0]
+    with db_transaction.atomic():
+        delivery.offers.filter(status=DeliveryOffer.Status.OFFERED).update(
+            status=DeliveryOffer.Status.SUPERSEDED, responded_at=now
+        )
+        offer = DeliveryOffer.objects.create(
+            delivery=delivery,
+            driver_id=top["driver_id"],
+            round=round_no,
+            rank=len(asked) + 1,
+            rating_snapshot=top["rating"],
+            live_deliveries_snapshot=top["live_deliveries"],
+            expires_at=now + offer_timeout(),
+        )
+        delivery.offer_round = round_no
+        delivery.next_offer_at = None
+        delivery.needs_attention = False
+        delivery.attention_reason = ""
+        delivery.save(
+            update_fields=[
+                "offer_round",
+                "next_offer_at",
+                "needs_attention",
+                "attention_reason",
+                "updated_at",
+            ]
+        )
+    return offer
+
+
+def start_dispatch(order: Order, by: User | None = None) -> Delivery:
+    """Open the trip for an order whose slices are all ready and ask the best rider."""
+    if order.status in (
+        Order.Status.DELIVERED,
+        Order.Status.CLOSED_AFTER_RATING,
+        Order.Status.CANCELLED,
+    ):
+        raise ValidationError({"order": f"Order is '{order.status}'."})
+    active = [s for s in order.sub_orders.all() if s.status not in VOID]
+    if not active:
+        raise ValidationError({"order": "Nothing left to deliver on this order."})
+    not_ready = [s for s in active if s.status != SubOrder.Status.READY]
+    if not_ready:
+        names = ", ".join(s.store.name for s in not_ready)
+        raise ValidationError({"order": f"Still waiting on: {names}."})
+
+    now = timezone.now()
+    delivery, _ = Delivery.objects.get_or_create(
+        order=order, defaults={"fee": money(order.delivery_fee)}
+    )
+    if delivery.driver_id:
+        raise ValidationError({"order": "A rider already has this order."})
+    if live_offer_for(delivery):
+        return delivery
+    if delivery.next_offer_at and delivery.next_offer_at > now:
+        return delivery
+    offer_next_rider(delivery, round_no=max(delivery.offer_round, 1))
+    delivery.refresh_from_db()
+    return delivery
+
+
+def accept_offer(offer: DeliveryOffer, driver: User) -> Delivery:
+    """The rider takes the trip. The first answer wins and the trip is theirs."""
+    if offer.driver_id != driver.id:
+        raise ValidationError({"offer": "That offer is not yours."})
+
+    now = timezone.now()
+    problem = ""
+    with db_transaction.atomic():
+        locked = DeliveryOffer.objects.select_for_update().get(pk=offer.pk)
+        delivery = Delivery.objects.select_for_update().get(pk=locked.delivery_id)
+        if locked.status != DeliveryOffer.Status.OFFERED:
+            problem = f"That offer is '{locked.status}'."
+        elif locked.expires_at <= now:
+            locked.status = DeliveryOffer.Status.EXPIRED
+            locked.responded_at = now
+            locked.save(update_fields=["status", "responded_at", "updated_at"])
+            problem = "That offer ran out of time."
+        elif delivery.driver_id:
+            locked.status = DeliveryOffer.Status.SUPERSEDED
+            locked.responded_at = now
+            locked.save(update_fields=["status", "responded_at", "updated_at"])
+            problem = "Another rider already took this trip."
+        else:
+            require_verified_driver(driver)
+            locked.status = DeliveryOffer.Status.ACCEPTED
+            locked.responded_at = now
+            locked.save(update_fields=["status", "responded_at", "updated_at"])
+            delivery.offers.filter(status=DeliveryOffer.Status.OFFERED).exclude(
+                pk=locked.pk
+            ).update(status=DeliveryOffer.Status.SUPERSEDED, responded_at=now)
+            delivery.driver = driver
+            delivery.status = Delivery.Status.ASSIGNED
+            delivery.assigned_at = now
+            delivery.needs_attention = False
+            delivery.attention_reason = ""
+            delivery.next_offer_at = None
+            delivery.save()
+
+    if problem:
+        raise ValidationError({"offer": problem})
+    return delivery
+
+
+def decline_offer(offer: DeliveryOffer, driver: User, reason: str = ""):
+    """The rider says no. The trip goes straight to the next rider."""
+    if offer.driver_id != driver.id:
+        raise ValidationError({"offer": "That offer is not yours."})
+
+    now = timezone.now()
+    with db_transaction.atomic():
+        locked = DeliveryOffer.objects.select_for_update().get(pk=offer.pk)
+        if locked.status != DeliveryOffer.Status.OFFERED:
+            raise ValidationError({"offer": f"That offer is '{locked.status}'."})
+        locked.status = DeliveryOffer.Status.DECLINED
+        locked.responded_at = now
+        locked.note = (reason or "")[:255]
+        locked.save(update_fields=["status", "responded_at", "note", "updated_at"])
+        delivery = locked.delivery
+        if delivery.driver_id:
+            return None
+        return offer_next_rider(
+            delivery, exclude_ids=[driver.id], round_no=locked.round
+        )
+
+
+def expire_delivery_offers(now=None) -> dict:
+    """Timed-out offers move on to the next rider; nobody keeps a silent trip."""
+    now = now or timezone.now()
+    counts = {"expired": 0, "offered": 0, "waiting": 0}
+    stale = DeliveryOffer.objects.filter(
+        status=DeliveryOffer.Status.OFFERED, expires_at__lte=now
+    ).select_related("delivery")
+    for offer in list(stale):
+        with db_transaction.atomic():
+            offer.status = DeliveryOffer.Status.EXPIRED
+            offer.responded_at = now
+            offer.save(update_fields=["status", "responded_at", "updated_at"])
+            counts["expired"] += 1
+            delivery = offer.delivery
+            if delivery.driver_id:
+                continue
+            nxt = offer_next_rider(
+                delivery, exclude_ids=[offer.driver_id], round_no=offer.round
+            )
+            if nxt is None:
+                counts["waiting"] += 1
+            else:
+                counts["offered"] += 1
+    return counts
+
+
+def dispatch_ready_orders(now=None) -> dict:
+    """Scheduler tick: start trips that have no rider, wake passes that paused."""
+    now = now or timezone.now()
+    started = 0
+    ready = Order.objects.filter(status=Order.Status.READY).select_related("city")
+    for order in ready:
+        delivery = getattr(order, "delivery", None)
+        if delivery is not None:
+            if delivery.driver_id or live_offer_for(delivery):
+                continue
+            if delivery.next_offer_at and delivery.next_offer_at > now:
+                continue
+        try:
+            start_dispatch(order)
+            started += 1
+        except ValidationError:
+            continue
+    return {"started": started}
+
+
+def reassign_delivery(
+    delivery: Delivery, new_driver: User, by: User | None = None, reason: str = ""
+) -> Delivery:
+    """Hand a live trip to another rider, mid-trip included.
+
+    The delivery fee is only posted when the trip is delivered, so a handover
+    before that moves the fee with the trip: the old rider's wallet never moved
+    and the new rider is paid once. A handover row keeps both histories honest.
+    """
+    if delivery.status in (Delivery.Status.DELIVERED, Delivery.Status.CANCELLED):
+        raise ValidationError({"delivery": f"Delivery is '{delivery.status}'."})
+    if delivery.driver_id is None:
+        raise ValidationError({"delivery": "That trip has no rider yet; assign one instead."})
+    if new_driver.role != User.Role.DRIVER:
+        raise ValidationError({"driver": "That user is not a driver."})
+    require_verified_driver(new_driver)
+    if new_driver.id == delivery.driver_id:
+        raise ValidationError({"driver": "That rider already has this trip."})
+
+    old_driver = delivery.driver
+    now = timezone.now()
+    was_picked_up = delivery.status == Delivery.Status.PICKED_UP
+    with db_transaction.atomic():
+        delivery.offers.filter(
+            driver=old_driver, status=DeliveryOffer.Status.ACCEPTED
+        ).update(status=DeliveryOffer.Status.REASSIGNED, responded_at=now)
+        delivery.offers.filter(status=DeliveryOffer.Status.OFFERED).update(
+            status=DeliveryOffer.Status.SUPERSEDED, responded_at=now
+        )
+        DeliveryHandover.objects.create(
+            delivery=delivery,
+            from_driver=old_driver,
+            to_driver=new_driver,
+            by=by,
+            reason=(reason or "")[:255],
+            was_picked_up=was_picked_up,
+        )
+        delivery.driver = new_driver
+        delivery.assigned_at = now
+        delivery.reassigned_at = now
+        delivery.needs_attention = False
+        delivery.attention_reason = ""
+        delivery.next_offer_at = None
+        delivery.save()
     return delivery
 
 
