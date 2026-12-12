@@ -17,7 +17,14 @@ Map<String, dynamic> tripJson(String status) => {
       'buyer_address': '١٢ شارع الجمهورية',
       'notes': 'الدور التالت',
       'stores': [
-        {'name': 'خضار الأمانة', 'address': 'شارع الجيش', 'phone': ''},
+        {
+          'sub_order_id': 21,
+          'name': 'خضار الأمانة',
+          'address': 'شارع الجيش',
+          'phone': '',
+          'status': status == 'assigned' ? 'ready' : 'with_driver',
+          'picked_up': status != 'assigned',
+        },
       ],
       'picked_up_at': status == 'assigned'
           ? null

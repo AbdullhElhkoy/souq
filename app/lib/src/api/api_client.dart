@@ -384,13 +384,49 @@ class ApiClient {
     return RiderDelivery.fromJson(data);
   }
 
-  /// "I have it from the store."
-  Future<RiderDelivery> pickupDelivery(int deliveryId) async {
+  /// "I have it from the store." With `subOrderId`, only that store's slice.
+  Future<RiderDelivery> pickupDelivery(int deliveryId, {int? subOrderId}) async {
     final data = await _send(
       'POST',
       'deliveries/$deliveryId/pickup/',
+      body: subOrderId == null ? null : {'sub_order': subOrderId},
     ) as Map<String, dynamic>;
     return RiderDelivery.fromJson(data['delivery'] as Map<String, dynamic>);
+  }
+
+  /// The offers waiting for an answer right now, and my availability switch.
+  Future<RiderOffers> riderOffers() async {
+    final data = await _send('GET', 'rider/offers/') as Map<String, dynamic>;
+    return RiderOffers.fromJson(data);
+  }
+
+  /// Take the trip. The server gives it to the first rider who answers.
+  Future<RiderDelivery> acceptOffer(int offerId) async {
+    final data = await _send(
+      'POST',
+      'rider/offers/$offerId/accept/',
+    ) as Map<String, dynamic>;
+    return RiderDelivery.fromJson(data['delivery'] as Map<String, dynamic>);
+  }
+
+  /// Pass it on. True when the server has asked the next rider.
+  Future<bool> declineOffer(int offerId, {String reason = ''}) async {
+    final data = await _send(
+      'POST',
+      'rider/offers/$offerId/decline/',
+      body: {'reason': reason},
+    ) as Map<String, dynamic>;
+    return data['next_offer_sent'] as bool? ?? false;
+  }
+
+  /// The rider's own switch on new offers; live trips carry on either way.
+  Future<bool> setAvailability(bool isAvailable) async {
+    final data = await _send(
+      'POST',
+      'rider/availability/',
+      body: {'is_available': isAvailable},
+    ) as Map<String, dynamic>;
+    return data['is_available'] as bool? ?? isAvailable;
   }
 
   /// Handed to the buyer: the store and the rider get paid.

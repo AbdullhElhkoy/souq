@@ -289,18 +289,30 @@ class SellerDashboard {
 class RiderStoreStop {
   const RiderStoreStop({
     required this.name,
+    this.subOrderId = 0,
     this.address = '',
     this.phone = '',
+    this.status = '',
+    this.pickedUp = false,
   });
 
   final String name;
+  final int subOrderId;
   final String address;
   final String phone;
+  final String status;
+  final bool pickedUp;
+
+  /// Still at the shop: the rider has not collected this slice yet.
+  bool get isWaiting => !pickedUp;
 
   factory RiderStoreStop.fromJson(Map<String, dynamic> json) => RiderStoreStop(
         name: json['name'] as String? ?? '',
+        subOrderId: json['sub_order_id'] as int? ?? 0,
         address: json['address'] as String? ?? '',
         phone: json['phone'] as String? ?? '',
+        status: json['status'] as String? ?? '',
+        pickedUp: json['picked_up'] as bool? ?? false,
       );
 }
 
@@ -393,6 +405,81 @@ class RiderDashboard {
   }
 }
 
+
+/// A trip the platform is offering this rider right now.
+class RiderOffer {
+  const RiderOffer({
+    required this.id,
+    required this.deliveryId,
+    required this.orderId,
+    required this.status,
+    required this.expiresAt,
+    required this.fee,
+    this.secondsLeft = 0,
+    this.itemsCount = 0,
+    this.buyerAddress = '',
+    this.notes = '',
+    this.stores = const [],
+  });
+
+  final int id;
+  final int deliveryId;
+  final int orderId;
+  final String status;
+  final DateTime expiresAt;
+  final double fee;
+  final int secondsLeft;
+  final int itemsCount;
+  final String buyerAddress;
+  final String notes;
+  final List<RiderStoreStop> stores;
+
+  /// Open means: still waiting for my answer and not past its deadline.
+  bool get isOpen => status == 'offered' && !isExpired;
+
+  bool get isExpired => !expiresAt.isAfter(DateTime.now());
+
+  factory RiderOffer.fromJson(Map<String, dynamic> json) => RiderOffer(
+        id: json['id'] as int,
+        deliveryId: json['delivery_id'] as int? ?? 0,
+        orderId: json['order_id'] as int? ?? 0,
+        status: json['status'] as String? ?? 'offered',
+        expiresAt: DateTime.tryParse(json['expires_at'] as String? ?? '')
+                ?.toLocal() ??
+            DateTime.now(),
+        fee: _money(json['fee']),
+        secondsLeft: json['seconds_left'] as int? ?? 0,
+        itemsCount: json['items_count'] as int? ?? 0,
+        buyerAddress: json['buyer_address'] as String? ?? '',
+        notes: json['notes'] as String? ?? '',
+        stores: (json['stores'] as List<dynamic>? ?? const [])
+            .map((e) => RiderStoreStop.fromJson(e as Map<String, dynamic>))
+            .toList(),
+      );
+}
+
+/// What `/rider/offers/` answers: my switch, the open offers, what I answered.
+class RiderOffers {
+  const RiderOffers({
+    required this.isAvailable,
+    required this.offers,
+    this.answered = const [],
+  });
+
+  final bool isAvailable;
+  final List<RiderOffer> offers;
+  final List<RiderOffer> answered;
+
+  factory RiderOffers.fromJson(Map<String, dynamic> json) => RiderOffers(
+        isAvailable: json['is_available'] as bool? ?? false,
+        offers: (json['offers'] as List<dynamic>? ?? const [])
+            .map((e) => RiderOffer.fromJson(e as Map<String, dynamic>))
+            .toList(),
+        answered: (json['answered'] as List<dynamic>? ?? const [])
+            .map((e) => RiderOffer.fromJson(e as Map<String, dynamic>))
+            .toList(),
+      );
+}
 
 /// What the server accepts at checkout. Online only by default; cash appears
 /// here only if the platform switched it on for a pilot.

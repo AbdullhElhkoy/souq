@@ -7,9 +7,14 @@ import 'package:material_ui/material_ui.dart';
 /// The server expires a store's slice on its own; this only shows the store how
 /// long it has left to answer.
 class CountdownText extends StatefulWidget {
-  const CountdownText({super.key, required this.deadline});
+  const CountdownText({super.key, required this.deadline, this.remaining});
 
   final DateTime deadline;
+
+  /// How long is left, when the caller already counts it down itself. With
+  /// this set the widget shows the number it is given instead of reading the
+  /// clock, so the caller and the label can never disagree.
+  final Duration? remaining;
 
   @override
   State<CountdownText> createState() => _CountdownTextState();
@@ -40,7 +45,8 @@ class _CountdownTextState extends State<CountdownText> {
 
   @override
   Widget build(BuildContext context) {
-    final remaining = widget.deadline.difference(DateTime.now());
+    final remaining =
+        widget.remaining ?? widget.deadline.difference(DateTime.now());
     final expired = remaining.isNegative;
     final urgent = !expired && remaining.inMinutes < 2;
     final scheme = Theme.of(context).colorScheme;

@@ -46,17 +46,25 @@ class _RiderDeliveryScreenState extends State<RiderDeliveryScreen> {
     }
   }
 
-  Future<void> _pickUp() async {
+  Future<void> _pickUp({int? subOrderId}) async {
     if (_busy) return;
     final messenger = ScaffoldMessenger.of(context);
     setState(() => _busy = true);
     try {
-      final trip =
-          await context.read<ApiClient>().pickupDelivery(widget.deliveryId);
+      final trip = await context
+          .read<ApiClient>()
+          .pickupDelivery(widget.deliveryId, subOrderId: subOrderId);
       if (!mounted) return;
       setState(() => _trip = trip);
+      final waiting = trip.stores.where((s) => s.isWaiting).length;
       messenger.showSnackBar(
-        const SnackBar(content: Text('تمام، الطلب معاك. ودّيه للعميل.')),
+        SnackBar(
+          content: Text(
+            waiting == 0
+                ? 'تمام، الطلب كله معاك. ودّيه للعميل.'
+                : 'سجلنا الاستلام. لسه في $waiting محل.',
+          ),
+        ),
       );
     } on ApiException catch (e) {
       messenger.showSnackBar(SnackBar(content: Text(e.message)));
@@ -91,6 +99,9 @@ class _RiderDeliveryScreenState extends State<RiderDeliveryScreen> {
   @override
   Widget build(BuildContext context) {
     final trip = _trip;
+    final waiting = trip == null
+        ? 0
+        : trip.stores.where((s) => s.isWaiting).length;
 
     return Scaffold(
       appBar: AppBar(
@@ -147,11 +158,27 @@ class _RiderDeliveryScreenState extends State<RiderDeliveryScreen> {
                 for (final store in trip.stores)
                   Card(
                     child: ListTile(
-                      leading: const Icon(Icons.storefront),
+                      leading: Icon(
+                        store.pickedUp ? Icons.check_circle : Icons.storefront,
+                        color: store.pickedUp
+                            ? Theme.of(context).colorScheme.primary
+                            : null,
+                      ),
                       title: Text(store.name),
                       subtitle: Text(
                         store.address.isEmpty ? 'العنوان مش مسجل' : store.address,
                       ),
+                      trailing: store.pickedUp
+                          ? const Text('استلمته')
+                          : (trip.isDelivered
+                              ? null
+                              : TextButton(
+                                  onPressed: _busy || store.subOrderId == 0
+                                      ? null
+                                      : () =>
+                                          _pickUp(subOrderId: store.subOrderId),
+                                  child: const Text('استلمت'),
+                                )),
                     ),
                   ),
                 const SizedBox(height: 16),
@@ -186,7 +213,7 @@ class _RiderDeliveryScreenState extends State<RiderDeliveryScreen> {
                       child: Text('الرحلة دي اتسلمت خلاص'),
                     ),
                   )
-                else if (trip.isPickedUp)
+                else if (waiting == 0)
                   FilledButton.icon(
                     onPressed: _busy ? null : _deliver,
                     icon: _busy
@@ -198,9 +225,9 @@ class _RiderDeliveryScreenState extends State<RiderDeliveryScreen> {
                         : const Icon(Icons.check),
                     label: const Text('اتسلّم للعميل'),
                   )
-                else
+                else ...[
                   FilledButton.icon(
-                    onPressed: _busy ? null : _pickUp,
+                    onPressed: _busy ? null : () => _pickUp(),
                     icon: _busy
                         ? const SizedBox(
                             height: 18,
@@ -208,8 +235,20 @@ class _RiderDeliveryScreenState extends State<RiderDeliveryScreen> {
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
                         : const Icon(Icons.inventory_2_outlined),
-                    label: const Text('استلمت من المحل'),
+                    label: Text(
+                      waiting == trip.stores.length
+                          ? 'استلمت من المحل'
+                          : 'استلمت الباقي',
+                    ),
                   ),
+                  if (trip.stores.length > waiting) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'لسه في $waiting محل ما استلمتش منه. التسليم بيقفل لما كل حاجة تبقى معاك.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ],
               ],
             ),
     );
